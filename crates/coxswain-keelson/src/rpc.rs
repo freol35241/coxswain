@@ -191,7 +191,8 @@ mod tests {
     }
 
     /// Pins the zenoh-ext encoding: count, then length-prefixed key and value.
-    /// Not checked here against the Python or TypeScript SDKs.
+    /// Python's `zenoh.ext.z_serialize` (eclipse-zenoh 1.10.2) gives the same
+    /// bytes.
     #[test]
     fn attachment_wire_format() {
         let caller = Caller::parse("a/b").unwrap();
