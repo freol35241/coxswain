@@ -19,11 +19,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coxswain_contract::{ClaimantId, ConnState, GeoPoint, Setpoint};
+use coxswain_keelson::proto::core::Envelope;
+use coxswain_keelson::proto::keelson::EmergencyStopState;
+use coxswain_keelson::proto::keelson::emergency_stop_state::State;
+use coxswain_keelson::proto::keelson::interfaces::ErrorResponse;
+use coxswain_keelson::proto::keelson::interfaces::emergency_stop::StopRequest;
+use coxswain_keelson::rpc::Code;
 use coxswain_keelson::{
     ClaimantClient, ConnEventCause, ConnReplyResult, Failsafe, Observer, StateUpdate,
 };
 use coxswain_model::LocalFrame;
+use prost::Message;
 use zenoh::Wait;
+use zenoh::query::{ConsolidationMode, QueryTarget};
 
 /// Not Keelson's default, so every test here also checks that the manifest's
 /// `keelson_base_path` reaches the keys (D-038).
@@ -483,6 +491,100 @@ fn grant_revoke_failsafe_end_to_end() {
         rpc("re-grant", || claimant.request_conn()),
         ConnReplyResult::Ok
     );
+}
+
+/// One call to `emergency_stop/v1` on every executor, as a stopper makes it.
+fn emergency(
+    session: &zenoh::Session,
+    procedure: &str,
+    request_id: &str,
+) -> Vec<Result<EmergencyStopState, ErrorResponse>> {
+    let request = StopRequest {
+        request_id: request_id.into(),
+    };
+    let replies = session
+        .get(format!(
+            "{BASE_PATH}/@v0/{VESSEL_ID}/@rpc/emergency_stop/v1/{procedure}/**"
+        ))
+        .target(QueryTarget::All)
+        .consolidation(ConsolidationMode::None)
+        .payload(request.encode_to_vec())
+        .timeout(Duration::from_secs(5))
+        .wait()
+        .unwrap();
+    let mut out = Vec::new();
+    while let Ok(reply) = replies.recv() {
+        out.push(match reply.result() {
+            Ok(s) => Ok(EmergencyStopState::decode(s.payload().to_bytes().as_ref()).unwrap()),
+            Err(e) => Err(ErrorResponse::decode(e.payload().to_bytes().as_ref()).unwrap()),
+        });
+    }
+    out
+}
+
+/// Keelson's emergency stop stops a vessel under way without touching the
+/// conn, holds until the reset that names it, and re-arms nothing (D-041).
+#[test]
+fn emergency_stop_end_to_end() {
+    let h = Harness::spawn("estop");
+    let (claimant, pump) = bring_up(&h);
+    let session = h.client_session();
+    let states = session
+        .declare_subscriber(format!(
+            "{BASE_PATH}/@v0/{VESSEL_ID}/pubsub/emergency_stop_state/coxswain"
+        ))
+        .wait()
+        .unwrap();
+    pump.set(Setpoint::HeadingSpeed {
+        heading_rad: 0.0,
+        speed_mps: 1.5,
+    });
+    h.wait_for(BRING_UP, "under way", |s| {
+        s.armed && s.surge_mps.unwrap_or(0.0) > 0.5
+    });
+
+    // A stranger: it never registered and holds nothing.
+    let replies = emergency(&session, "stop", "s-1");
+    let latched = EmergencyStopState {
+        state: State::Latched as i32,
+        request_id: "s-1".into(),
+    };
+    assert_eq!(replies, [Ok(latched.clone())]);
+    // The pump still streams: its setpoints keep the conn and drive nothing.
+    let stopped = h.wait_for(Duration::from_secs(5), "stopped", |s| !s.armed);
+    assert_eq!(stopped.failsafe.as_deref(), Some("Stop"));
+    let later = h.collect_for(Duration::from_secs(3));
+    assert!(later.iter().all(|s| !s.armed && s.conn == "held:7"));
+    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::RefusedStop);
+
+    // Everyone reading the bus sees it latched.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("no latched state");
+        let Ok(Some(sample)) = states.recv_timeout(remaining) else {
+            continue;
+        };
+        let envelope = Envelope::decode(sample.payload().to_bytes().as_ref()).unwrap();
+        if EmergencyStopState::decode(envelope.payload.as_slice()).unwrap() == latched {
+            break;
+        }
+    }
+
+    let replies = emergency(&session, "reset", "another");
+    assert_eq!(
+        replies[0].as_ref().unwrap_err().code,
+        Code::InvalidState as i32
+    );
+    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::RefusedStop);
+
+    let replies = emergency(&session, "reset", "s-1");
+    assert_eq!(replies[0].as_ref().unwrap().state, State::Clear as i32);
+    let after = h.collect_for(Duration::from_secs(3));
+    assert!(after.iter().all(|s| !s.armed), "a reset re-arms nothing");
+    assert_eq!(after.last().unwrap().failsafe, None);
+    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::Ok);
 }
 
 /// D-008 as an assertion: kill the router mid-scenario and the vessel holds

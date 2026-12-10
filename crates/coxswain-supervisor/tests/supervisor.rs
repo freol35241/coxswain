@@ -1451,6 +1451,24 @@ fn stop_disarms_whoever_holds_the_conn() {
     assert!(!d.stop_silent);
 }
 
+/// Releasing one source does not release another: the bus cannot undo the RC
+/// kill, nor the reverse.
+#[test]
+fn each_stop_source_releases_only_itself() {
+    for (first, second) in [
+        (StopSource::Rc, StopSource::External),
+        (StopSource::External, StopSource::Rc),
+    ] {
+        let mut sup = armed(GeofenceAction::Hold);
+        sup.stop_report(first, true, ts(10));
+        sup.stop_report(second, true, ts(10));
+        sup.stop_report(first, false, ts(20));
+        assert_eq!(sup.arm(AUTONOMY), Err(ArmError::Stopped));
+        sup.stop_report(second, false, ts(30));
+        sup.arm(AUTONOMY).unwrap();
+    }
+}
+
 #[test]
 fn arm_refused_under_stop_and_release_rearms_nothing() {
     let mut sup = armed_with_rc_stop(false);

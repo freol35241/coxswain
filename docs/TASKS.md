@@ -237,7 +237,7 @@ this before freezing far-end firmware.
       `keelson-control`:
       - [x] Groundwork: protos at keelson #489, interface keys and tokens,
             typed errors, the `caller` attachment.
-      - [ ] `emergency_stop/v1` as a second stop source.
+      - [x] `emergency_stop/v1` as a second stop source.
       - [ ] Orders and streams in the core.
       - [ ] `control_ownership/v1`, `vehicle_lifecycle/v1`,
             `vehicle_control/v1`, `vehicle_navigation/v1`; schema 11; the old

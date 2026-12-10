@@ -155,6 +155,10 @@ pub enum StopSource {
     /// The RC kill channel, conn-terminated.
     #[default]
     Rc,
+    /// An emergency stop from above the conn node, through an external
+    /// interface (D-041). Never declared: it reports when there is a stop,
+    /// so it has no silence to judge.
+    External,
 }
 
 /// A declared stop source. `stop_on_silence` decides whether the source
@@ -168,7 +172,7 @@ pub struct StopSourceConfig {
 }
 
 /// One slot per `StopSource` variant.
-pub const MAX_STOP_SOURCES: usize = 1;
+pub const MAX_STOP_SOURCES: usize = 2;
 
 /// Vessel-specific constants of the failsafe matrix; the matrix itself is
 /// firmware logic.

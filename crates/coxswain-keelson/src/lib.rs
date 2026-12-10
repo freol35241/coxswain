@@ -13,6 +13,7 @@ mod bus;
 mod claimant;
 mod command;
 mod convert;
+mod emergency_stop;
 mod error;
 pub mod keys;
 mod observer;
@@ -27,6 +28,7 @@ pub use bus::{
 pub use claimant::ClaimantClient;
 pub use command::{CommandServer, ConnEvent, Event, ReplyHandle};
 pub use convert::{ned_cov_to_enu, setpoint_from_proto, setpoint_to_proto};
+pub use emergency_stop::{EmergencyCall, EmergencyLatch};
 pub use error::Error;
 pub use observer::{ConnEventUpdate, HealthUpdate, Observer, StateUpdate};
 pub use proto::coxswain::Failsafe;

@@ -53,8 +53,8 @@ in DECISIONS.md; this file only fixes the vocabulary.
   supervisor event.
 - **Stop source.** A declared input that can stop the vessel without holding
   the conn: while engaged, the vessel is disarmed whoever holds it and arming
-  is refused (D-037). The RC kill channel is one; Keelson `safety_state` will
-  be another. Not a claimant.
+  is refused (D-037). The RC kill channel is one, Keelson's emergency stop
+  (`emergency_stop/v1`, D-041) the other. Not a claimant.
 - **Telemetry receiver (observer).** Anything that reads what Coxswain
   publishes: state, raw streams, health, conn state, manifest info. No identity,
   no registration, no authority. Losing one changes nothing (D-035).

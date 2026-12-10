@@ -136,6 +136,7 @@ struct StopInput {
 fn stop_index(source: StopSource) -> usize {
     match source {
         StopSource::Rc => 0,
+        StopSource::External => 1,
     }
 }
 
