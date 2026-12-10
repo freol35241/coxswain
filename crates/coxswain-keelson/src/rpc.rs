@@ -4,6 +4,7 @@
 //! attachment (§3.8).
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use prost::Message;
@@ -53,9 +54,25 @@ pub fn caller_attachment(caller: &Caller, operator: Option<&str>) -> ZBytes {
     zenoh_ext::z_serialize(&map)
 }
 
-/// One RPC in flight. Dropping it unanswered leaves the caller to time out.
+/// An attachment that does not decode is no attachment (§3.8). That includes
+/// one that makes zenoh-ext 1.10 panic: it allocates whatever length the
+/// sender claims. One large enough to fail the allocation still aborts the
+/// process, which nothing here can catch (D-041).
+fn decode_attachment(query: &Query) -> HashMap<String, String> {
+    let Some(attachment) = query.attachment() else {
+        return HashMap::new();
+    };
+    catch_unwind(AssertUnwindSafe(|| zenoh_ext::z_deserialize(attachment)))
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// One RPC in flight. It may be kept and answered later, from any thread.
+/// Dropped unanswered, it refuses: a served procedure is never silent (§3.6).
 pub struct Call {
     query: Query,
+    answered: bool,
     /// The key this procedure is served on. A caller may address every
     /// responder with a wildcard (§3.7), so the query's own key does not say
     /// who answered.
@@ -66,13 +83,10 @@ pub struct Call {
 
 impl Call {
     fn new(query: Query, key: Arc<str>) -> Self {
-        // An attachment that does not decode is no attachment (§3.8).
-        let mut attachment: HashMap<String, String> = query
-            .attachment()
-            .and_then(|a| zenoh_ext::z_deserialize(a).ok())
-            .unwrap_or_default();
+        let mut attachment = decode_attachment(&query);
         Self {
             query,
+            answered: false,
             key,
             caller: attachment
                 .get(ATTACHMENT_CALLER)
@@ -104,7 +118,8 @@ impl Call {
         Ok(M::decode(bytes.as_ref())?)
     }
 
-    pub fn reply(self, response: &impl Message) {
+    pub fn reply(mut self, response: &impl Message) {
+        self.answered = true;
         // A failed reply means the caller is already gone; nothing to do.
         let _ = self
             .query
@@ -112,7 +127,12 @@ impl Call {
             .wait();
     }
 
-    pub fn refuse(self, code: Code, why: &str) {
+    pub fn refuse(mut self, code: Code, why: &str) {
+        self.send_error(code, why);
+    }
+
+    fn send_error(&mut self, code: Code, why: &str) {
+        self.answered = true;
         let response = ErrorResponse {
             error_description: why.to_string(),
             code: code as i32,
@@ -121,16 +141,35 @@ impl Call {
     }
 }
 
+impl Drop for Call {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        if std::thread::panicking() {
+            self.send_error(Code::Internal, "internal error");
+        } else {
+            self.send_error(Code::Unavailable, "not handled");
+        }
+    }
+}
+
 /// One Keelson interface being served. Dropping it stops serving.
 pub struct Interface {
-    _queryables: Vec<Queryable<()>>,
+    // Dropped first, so the token never advertises what no longer answers.
     _token: LivelinessToken,
+    _queryables: Vec<Queryable<()>>,
 }
 
 /// Serves `interface` (`emergency_stop/v1`) under the `coxswain` producer.
 /// Each procedure comes with its handler; the list must be the whole
-/// interface (§3.6). Handlers run on zenoh's threads. The interface token is
-/// declared last, so presence implies every procedure answers (§5).
+/// interface (§3.6). The interface token is declared last, so presence implies
+/// every procedure answers (§5).
+///
+/// A handler must not block. It runs on the thread that receives everything
+/// on its link, an emergency stop included, so it decodes and queues, and the
+/// control loop answers. One that panics is refused as `INTERNAL`: left to
+/// unwind, the panic would end that thread and all reception with it.
 pub fn serve<H>(
     session: &zenoh::Session,
     base_path: &str,
@@ -149,7 +188,11 @@ where
         let queryable = session
             .declare_queryable(&*key)
             .complete(true)
-            .callback(move |query| handler(Call::new(query, reply_key.clone())))
+            .callback(move |query| {
+                let call = Call::new(query, reply_key.clone());
+                // The unwinding drops the call, which refuses it.
+                let _ = catch_unwind(AssertUnwindSafe(|| handler(call)));
+            })
             .wait()?;
         queryables.push(queryable);
     }
@@ -160,8 +203,8 @@ where
         ))
         .wait()?;
     Ok(Interface {
-        _queryables: queryables,
         _token: token,
+        _queryables: queryables,
     })
 }
 

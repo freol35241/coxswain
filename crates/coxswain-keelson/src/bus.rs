@@ -20,7 +20,7 @@ use zenoh::liveliness::LivelinessToken;
 use zenoh::pubsub::Subscriber;
 
 use crate::convert::{open, seal, wall_to_proto};
-use crate::error::Error;
+use crate::error::{Error, or_abort};
 use crate::keys::{self, COXSWAIN, subject};
 use crate::proto::foxglove::location_fix::PositionCovarianceType;
 use crate::proto::keelson::location_fix_quality::{FixType, RtkStatus};
@@ -431,7 +431,7 @@ impl KeelsonBusInput {
                 let dropped = Arc::clone(&dropped);
                 let sub = session
                     .declare_subscriber(key)
-                    .callback(move |sample| {
+                    .callback(or_abort(move |sample: zenoh::sample::Sample| {
                         let at = Instant::now();
                         match decode(subj, &sample.payload().to_bytes()) {
                             Some(s) => {
@@ -441,7 +441,7 @@ impl KeelsonBusInput {
                                 dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                    })
+                    }))
                     .wait()?;
                 subscribers.push(sub);
             }

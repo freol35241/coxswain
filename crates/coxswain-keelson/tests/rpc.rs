@@ -152,6 +152,86 @@ fn the_caller_is_read_from_the_attachment() {
     }
 }
 
+/// zenoh-ext panics on a length past what it can allocate. That must cost
+/// the sender its identity, not the vessel its hearing.
+#[test]
+fn an_attachment_that_panics_the_decoder_is_no_caller() {
+    let session = isolated_session();
+    let _interface = serve_echo(&session);
+    // One entry, whose key claims 2^63 bytes.
+    let mut hostile = vec![0x01];
+    hostile.extend([0x80; 9]);
+    hostile.extend([0x01, b'x']);
+
+    let hostile = Some(ZBytes::from(hostile));
+    let replies = call(
+        &session,
+        &format!("{RPC}/reset/coxswain"),
+        vec![],
+        hostile.clone(),
+    );
+    let error = replies[0].as_ref().unwrap_err();
+    assert_eq!(error.code, Code::PermissionDenied as i32);
+    // A stop needs no caller, so it works regardless.
+    let replies = call(&session, &format!("{RPC}/stop/**"), vec![], hostile);
+    assert!(replies[0].is_ok());
+}
+
+#[test]
+fn a_call_is_never_met_with_silence() {
+    let session = isolated_session();
+    let dropped: fn(Call) = drop;
+    let panics: fn(Call) = |_call| panic!("on purpose");
+    let _interface = serve(
+        &session,
+        BASE,
+        "rpc",
+        "emergency_stop/v1",
+        [("stop", dropped), ("reset", panics)],
+    )
+    .unwrap();
+    for (procedure, code) in [
+        ("stop", Code::Unavailable),
+        ("reset", Code::Internal),
+        // And it still hears the next one.
+        ("stop", Code::Unavailable),
+    ] {
+        let replies = call(
+            &session,
+            &format!("{RPC}/{procedure}/coxswain"),
+            vec![],
+            None,
+        );
+        assert_eq!(replies.len(), 1, "{procedure}");
+        assert_eq!(replies[0].as_ref().unwrap_err().code, code as i32);
+    }
+}
+
+/// An interface answers from the control loop, so a call outlives its
+/// handler.
+#[test]
+fn a_call_can_be_answered_later_from_another_thread() {
+    let session = isolated_session();
+    let (tx, rx) = std::sync::mpsc::channel::<Call>();
+    let _interface = serve(
+        &session,
+        BASE,
+        "rpc",
+        "emergency_stop/v1",
+        [("stop", move |call| tx.send(call).unwrap())],
+    )
+    .unwrap();
+    let control_loop = std::thread::spawn(move || {
+        let call = rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        call.reply(&EmergencyStopState::default());
+    });
+    let replies = call(&session, &format!("{RPC}/stop/**"), vec![], None);
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].is_ok());
+    control_loop.join().unwrap();
+}
+
 #[test]
 fn the_interface_token_lives_as_long_as_the_interface() {
     let session = isolated_session();

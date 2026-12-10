@@ -1044,12 +1044,19 @@ it; until then the network is trusted, D-034). The manifest declares each one:
 - `[[claimant]] may_reset`, who may clear a stop. A manifest that declares a
   caller must give it to at least one. With no caller declared anyone may
   reset, which is Keelson's rule.
-- `[failsafe] stream_stale_ms`, when a connected stream counts as stale.
+- `[failsafe] stream_stale_ms`, when a connected stream counts as stale. At
+  most `claimant_heartbeat_ms`, or the owner would be lost first.
 
 Declared callers are registered at boot and stay registered, so D-038's
 inferred unregister is not needed. The RC claimant cannot have a `caller`,
 which replaces D-040's reserved list. `AUTONOMY` can, which closes driving as
 the boot holder without being declared. Schema 11.
+
+A boot grant (`conn_grant_default = "autonomy"`) must prove itself like any
+other: an `AUTONOMY` with a `caller` keeps the conn only while alive as below,
+from `claimant_heartbeat` after boot. Otherwise a station would wait on the
+consent of an owner that is not there. Keelson starts with nobody in control;
+starting with autonomy is the manifest's declared exception.
 
 **Ownership.**
 
@@ -1065,7 +1072,8 @@ the boot holder without being declared. Schema 11.
 | reflex | `ClaimantLost`, to nobody. Fallback owner `none` |
 
 `hand_over` is one operation so that a failed grant cannot cost the owner the
-conn. The adapter keeps the pending request and its timeout; that is
+conn, and it counts as a heartbeat of the new owner, whose last one may be as
+old as its request. The adapter keeps the pending request and its timeout; that is
 bookkeeping, the owner's consent and the supervisor move the conn. RC is
 published as the owner `{vessel_id}/coxswain/rc`.
 
@@ -1078,6 +1086,21 @@ vanishes if the vessel's own link drops too. Two costs, accepted: a hung
 process whose session lives keeps the conn, and after a dropped link the
 token can take zenoh's lease to go (10 s by default), during which the last
 order stands.
+
+A token names its producer, which may be shorter than the caller's
+`source_id`: `roc-gbg/console` covers `roc-gbg/console/2`. Any prefix of the
+`source_id` counts.
+
+Coxswain must not itself go deaf. Zenoh runs callbacks on the thread that
+receives everything on a link, so a panic in one ends reception while the
+vessel drives on. An RPC handler that panics is caught and answered
+`INTERNAL`; any other bus callback that panics aborts the process, and the
+effectors' failsafes and systemd take over (D-027).
+
+Known risk: zenoh-ext 1.10 allocates whatever length a `caller` attachment
+claims, so a malformed one from any bus client can exhaust memory and kill
+the process. It comes back disarmed, and no longer stopped. Accepted on a
+trusted network (D-034) until zenoh fixes it.
 
 Keelson's section 5 forbids a token to a client that only calls RPCs, so a
 station that publishes nothing cannot own `motion` here. Asked for upstream:
@@ -1118,8 +1141,8 @@ RC belongs with RC arming (TASKS).
 **Interfaces served**, each whole:
 
 - `emergency_stop/v1`, `control_ownership/v1`.
-- `vehicle_lifecycle/v1`: `arm`; `emergency_stop` into the same latch;
-  `set_mode` is `UNSUPPORTED`.
+- `vehicle_lifecycle/v1`: `arm`; `emergency_stop` into the same latch, under a
+  `request_id` Coxswain makes up, since the call has none; `set_mode` is `UNSUPPORTED`.
 - `vehicle_control/v1`: axes `steering` and `throttle`, as `DirectEffort`.
 - `vehicle_navigation/v1`: position target, cruise speed over ground, heading
   order. A course over ground, a speed through water, a turn rate or radius
