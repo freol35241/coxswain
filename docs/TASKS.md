@@ -229,16 +229,22 @@ this before freezing far-end firmware.
       under `coxswain/guidance`, silent when none is in force.
 - [ ] Retire coxswain-specific subjects as Keelson registers them (D-034):
       the three accuracy subjects (proposed in keelson #449) and
-      `rudder_angle_deg_setpoint` (asked for on keelson #328). Move the pin
-      past 0.6.0-pre.19 when a release has `thrust_newton_setpoint`.
+      `rudder_angle_deg_setpoint` (asked for on keelson #328).
 - [x] D-035 code split: `TelemetryPublisher` and `CommandServer` from
       `VesselEndpoint`, opened separately; `Observer` beside `ClaimantClient`;
       conformance tests against the vendored Keelson registry and keyspace.
-- [ ] Serve Keelson's conn interface once Keelson merges one (#399), with its
-      RPC keys; `vehicle_navigation/v1` and `vehicle_lifecycle/v1` as the
-      calling station's claimant operations (D-035). The adapter unregisters
-      a station whose liveliness token goes, else after ten
-      `claimant_heartbeat`s of silence (D-038).
+- [ ] Keelson's emergency stop and control ownership (D-041), on the branch
+      `keelson-control`:
+      - [x] Groundwork: protos at keelson #489, interface keys and tokens,
+            typed errors, the `caller` attachment.
+      - [ ] `emergency_stop/v1` as a second stop source.
+      - [ ] Orders and streams in the core.
+      - [ ] `control_ownership/v1`, `vehicle_lifecycle/v1`,
+            `vehicle_control/v1`, `vehicle_navigation/v1`; schema 11; the old
+            conn RPCs and `pubsub/setpoint/*` removed.
+      - [ ] `vehicle_mission/v1`.
+      - [ ] Pin to a Keelson pre-release that has the interfaces, then merge
+            to `main`.
 - [ ] `coxswain-manifest` subcommand deriving a SIL manifest from a vessel
       manifest, if hand-kept variants turn out to drift (D-034).
 - [x] Stops as a supervisor input (D-037): the RC kill disarms whoever holds
@@ -249,9 +255,6 @@ this before freezing far-end firmware.
       (D-038).
 - [x] Turn order `TurnRateSpeed` beside `HeadingSpeed` (D-039), with
       `yaw_rate_degps_setpoint` under `coxswain/guidance`.
-- [ ] Keelson `safety_state` as an external stop source once keelson #332
-      merges (D-037): adapter consumer, manifest declaration, and the
-      compiler rule counting stop-on-silence on it against `self_sufficient`.
 
 ## Phase 8: Conn node firmware (reference deployment)
 

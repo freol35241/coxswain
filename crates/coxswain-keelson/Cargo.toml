@@ -13,6 +13,9 @@ coxswain-n2k = { path = "../coxswain-n2k" }
 # The native external interface (D-003). Pinned to the zenoh 1.10 line Keelson
 # 0.6.0-pre.19 moved to, and the zenohd the devcontainer ships.
 zenoh = "1.10"
+# The RPC attachment's wire format (Keelson spec 3.8): its string map is
+# serialized by zenoh-ext, and the Python and TypeScript SDKs do the same.
+zenoh-ext = "1.10"
 # Keelson payloads are protobuf.
 prost = "0.14"
 prost-types = "0.14"
