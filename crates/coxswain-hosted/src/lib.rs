@@ -16,7 +16,7 @@ use coxswain_contract::{
 };
 use coxswain_estimator::Estimator;
 use coxswain_guidance::Guidance;
-use coxswain_supervisor::{MAX_CLAIMANTS, Supervisor};
+use coxswain_supervisor::Supervisor;
 
 mod conn_watch;
 
@@ -42,7 +42,7 @@ pub struct TickOutput {
 
 /// The composed core: one estimator, one guidance, one supervisor, driven by
 /// `tick`. Claimant calls forward to the supervisor; measurements forward to
-/// the estimator; power and per-claimant setpoints are cached latest-wins.
+/// the estimator; power and the holder's setpoint are cached latest-wins.
 pub struct Core {
     estimator: Estimator,
     guidance: Guidance,
@@ -52,9 +52,8 @@ pub struct Core {
     /// tau-direct behavior.
     allocator: Option<Allocator>,
     power: PowerStatus,
-    /// Latest setpoint per claimant. Sized to the supervisor registry: a
-    /// sender beyond it could never hold the conn, so dropping it is safe.
-    setpoints: [Option<(ClaimantId, Setpoint)>; MAX_CLAIMANTS],
+    /// The holder's latest setpoint since it was granted the conn (D-040).
+    setpoint: Option<Setpoint>,
 }
 
 impl Core {
@@ -87,7 +86,7 @@ impl Core {
                 t: Timestamp::from_nanos(0),
                 voltage_v: f64::NAN,
             },
-            setpoints: [None; MAX_CLAIMANTS],
+            setpoint: None,
         }
     }
 
@@ -98,7 +97,11 @@ impl Core {
     }
 
     pub fn request_conn(&mut self, id: ClaimantId, now: Timestamp) -> Result<(), ClaimError> {
-        self.supervisor.request_conn(id, now)
+        self.supervisor.request_conn(id, now)?;
+        // A grant starts clean: whatever was in force belonged to another
+        // holder, or to this one before it lost the conn.
+        self.setpoint = None;
+        Ok(())
     }
 
     pub fn release_conn(&mut self, id: ClaimantId) -> Result<(), ClaimError> {
@@ -109,15 +112,9 @@ impl Core {
         self.supervisor.heartbeat(id, now)
     }
 
-    /// Frees the claimant's registry slot and its staged setpoint (D-038).
+    /// Frees the claimant's registry slot (D-038).
     pub fn unregister(&mut self, id: ClaimantId) -> Result<(), ClaimError> {
-        self.supervisor.unregister(id)?;
-        for slot in &mut self.setpoints {
-            if matches!(slot, Some((c, _)) if *c == id) {
-                *slot = None;
-            }
-        }
-        Ok(())
+        self.supervisor.unregister(id)
     }
 
     pub fn conn(&self) -> ConnState {
@@ -139,6 +136,11 @@ impl Core {
     /// A stop source's current state (D-037), on every frame it delivers.
     pub fn stop_report(&mut self, source: StopSource, engaged: bool, now: Timestamp) {
         self.supervisor.stop_report(source, engaged, now);
+        // Here as well as in `tick`: a stop engaged and released between
+        // two ticks still ends the setpoint.
+        if engaged {
+            self.setpoint = None;
+        }
     }
 
     // Data plane.
@@ -151,17 +153,12 @@ impl Core {
         self.power = p;
     }
 
-    /// Latest-wins per claimant. Only the conn holder's setpoint reaches the
-    /// supervisor, but every claimant may stage one.
+    /// Latest-wins. Dropped unless `id` holds the conn now, and while
+    /// stopped (D-040): a stop released before the next tick would otherwise
+    /// leave a setpoint sent under it in force.
     pub fn set_setpoint(&mut self, id: ClaimantId, sp: Setpoint) {
-        if let Some(slot) = self
-            .setpoints
-            .iter_mut()
-            .find(|s| matches!(s, Some((c, _)) if *c == id))
-        {
-            *slot = Some((id, sp));
-        } else if let Some(slot) = self.setpoints.iter_mut().find(|s| s.is_none()) {
-            *slot = Some((id, sp));
+        if self.supervisor.conn() == ConnState::Held(id) && !self.supervisor.stopped() {
+            self.setpoint = Some(sp);
         }
     }
 
@@ -172,18 +169,12 @@ impl Core {
     pub fn tick(&mut self, now: Timestamp) -> TickOutput {
         let state = self.estimator.state(now);
         let health = self.estimator.health(now);
-        let holder_setpoint = match self.supervisor.conn() {
-            ConnState::Held(holder) => self
-                .setpoints
-                .iter()
-                .flatten()
-                .find(|(id, _)| *id == holder)
-                .map(|(_, sp)| *sp),
-            ConnState::Unheld => None,
-        };
         let directive =
             self.supervisor
-                .tick(now, &health, state.as_ref(), &self.power, holder_setpoint);
+                .tick(now, &health, state.as_ref(), &self.power, self.setpoint);
+        if directive.failsafe == Some(FailsafeCause::Stop) {
+            self.setpoint = None;
+        }
         let (demand, reference) = match (directive.arming, &state) {
             (ArmingState::Armed, Some(s)) => (
                 self.guidance.tick(&directive.setpoint, s),

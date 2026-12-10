@@ -1435,8 +1435,18 @@ fn run() -> Result<(), String> {
     let base_path = manifest.keelson_base_path.as_str();
     let telemetry = TelemetryPublisher::new(&session, base_path, manifest.vessel_id.as_str())
         .map_err(|e| format!("keelson telemetry: {e}"))?;
-    let mut command = CommandServer::new(&session, base_path, manifest.vessel_id.as_str())
-        .map_err(|e| format!("keelson command interface: {e}"))?;
+    // From the manifest, not from `rc_link`: the id is RC's whether or not
+    // this run opened the link. AUTONOMY is not reserved, the bus is the
+    // only way it is claimed today.
+    let reserved: Vec<ClaimantId> = manifest
+        .rc
+        .and_then(|rc| rc.claimant)
+        .map(|c| ClaimantId(c.id))
+        .into_iter()
+        .collect();
+    let mut command =
+        CommandServer::new(&session, base_path, manifest.vessel_id.as_str(), &reserved)
+            .map_err(|e| format!("keelson command interface: {e}"))?;
 
     let raw_sources = raw_source_ids(manifest.sensors.as_slice());
 

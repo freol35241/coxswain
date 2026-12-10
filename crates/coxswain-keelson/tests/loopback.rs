@@ -33,7 +33,7 @@ fn isolated_session() -> zenoh::Session {
 #[test]
 fn claimant_grant_flow_and_streams() {
     let session = isolated_session();
-    let mut command = CommandServer::new(&session, "cox_test", "loopback").unwrap();
+    let mut command = CommandServer::new(&session, "cox_test", "loopback", &[]).unwrap();
     let telemetry = TelemetryPublisher::new(&session, "cox_test", "loopback").unwrap();
 
     let state = VesselState {
@@ -147,5 +147,42 @@ fn claimant_grant_flow_and_streams() {
 
     stop.store(true, Ordering::Relaxed);
     loop_thread.join().unwrap();
+    session.close().wait().unwrap();
+}
+
+/// A claimant on the conn node (RC) cannot be spoken for from the bus
+/// (D-040): every RPC is refused and a setpoint, which would count as its
+/// heartbeat, never reaches the loop.
+#[test]
+fn reserved_claimant_is_refused_from_the_bus() {
+    const RC: ClaimantId = ClaimantId(1);
+    let session = isolated_session();
+    let mut command = CommandServer::new(&session, "cox_test", "reserved", &[RC]).unwrap();
+
+    let rc = ClaimantClient::new(session.clone(), "cox_test", "reserved", RC);
+    for result in [
+        rc.register(),
+        rc.request_conn(),
+        rc.release_conn(),
+        rc.unregister(),
+        rc.arm(),
+        rc.disarm(),
+    ] {
+        assert_eq!(result.unwrap(), ConnReplyResult::Reserved);
+    }
+
+    // The other claimant's setpoint is the fence: once it is in, the
+    // reserved one published before it would be too.
+    let other = ClaimantClient::new(session.clone(), "cox_test", "reserved", ClaimantId(7));
+    rc.publish_setpoint(&Setpoint::Idle).unwrap();
+    other.publish_setpoint(&Setpoint::Idle).unwrap();
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + RECV_TIMEOUT;
+    while events.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no setpoint arrived");
+        events.extend(command.poll().into_iter().map(|(event, _)| event));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(events, [ConnEvent::Setpoint(ClaimantId(7), Setpoint::Idle)]);
     session.close().wait().unwrap();
 }

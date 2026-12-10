@@ -13,7 +13,8 @@ use coxswain_contract::{
     ArmingState, BoundedList, ClaimantId, ClaimantPriority, ConnGrantDefault, ConnState,
     EffectorConfig, EffectorId, EffectorKind, EstimatorConfig, ForceDemand, Fossen3DofParams,
     GeoPoint, GeofenceAction, GeofenceConfig, GuidanceReference, License, ModelParams, PowerStatus,
-    SensorConfig, SensorId, SensorRole, Setpoint, SupervisorConfig, Timestamp, VesselConfig,
+    SensorConfig, SensorId, SensorRole, Setpoint, StopSource, SupervisorConfig, Timestamp,
+    VesselConfig,
 };
 use coxswain_hosted::{ArmError, Core, FailsafeCause, TickOutput};
 use coxswain_model::LocalFrame;
@@ -683,6 +684,65 @@ fn higher_priority_claimant_preempts_conn_cleanly() {
     assert!(h.core.release_conn(TELEOP).is_err());
     let out = h.step();
     assert_eq!(out.directive.conn, ConnState::Held(RC));
+}
+
+/// D-040: a regained conn starts without a setpoint. The one the claimant
+/// had before it was preempted must not drive, nor one that arrived while
+/// another held the conn.
+#[test]
+fn regained_conn_does_not_resume_an_old_setpoint() {
+    let mut h = Harness::new(no_fence());
+    h.bring_up();
+    h.core.set_setpoint(TELEOP, north(1.0));
+    assert_eq!(h.step().directive.setpoint, north(1.0));
+
+    let now = h.sim.now();
+    h.core.register(RC, now).unwrap();
+    h.core.request_conn(RC, now).unwrap();
+    assert_eq!(h.step().directive.setpoint, Setpoint::Idle);
+    h.core.set_setpoint(RC, north(0.5));
+    h.core.set_setpoint(TELEOP, north(1.0));
+    assert_eq!(h.step().directive.setpoint, north(0.5));
+
+    h.core.release_conn(RC).unwrap();
+    h.core.request_conn(TELEOP, h.sim.now()).unwrap();
+    let out = h.step();
+    assert_eq!(out.directive.conn, ConnState::Held(TELEOP));
+    assert_eq!(out.directive.arming, ArmingState::Armed);
+    assert_eq!(out.directive.setpoint, Setpoint::Idle);
+
+    h.core.set_setpoint(TELEOP, north(0.8));
+    assert_eq!(h.step().directive.setpoint, north(0.8));
+}
+
+/// D-040: a stop ends the holder's setpoint, and one sent under the stop is
+/// dropped. Releasing the stop and arming bring back neither, whether or not
+/// a tick saw the stop.
+#[test]
+fn stop_ends_the_setpoint() {
+    for ticked in [true, false] {
+        let mut h = Harness::new(no_fence());
+        h.bring_up();
+        h.core.set_setpoint(TELEOP, north(1.0));
+        assert_eq!(h.step().directive.setpoint, north(1.0));
+
+        h.core.stop_report(StopSource::Rc, true, h.sim.now());
+        if ticked {
+            assert_eq!(h.step().directive.arming, ArmingState::Disarmed);
+            // Still streaming, in the same loop pass as the release: the
+            // hosted loop drains the bus before the RC link.
+            h.core.set_setpoint(TELEOP, north(1.0));
+        }
+        h.core.stop_report(StopSource::Rc, false, h.sim.now());
+        h.core.arm(TELEOP).unwrap();
+        let out = h.step();
+        assert_eq!(out.directive.conn, ConnState::Held(TELEOP));
+        assert_eq!(out.directive.arming, ArmingState::Armed);
+        assert_eq!(out.directive.setpoint, Setpoint::Idle);
+
+        h.core.set_setpoint(TELEOP, north(0.8));
+        assert_eq!(h.step().directive.setpoint, north(0.8));
+    }
 }
 
 /// Scenario 8 (D-026/D-027): the underactuated rudderboat (ESC + rudder, no
