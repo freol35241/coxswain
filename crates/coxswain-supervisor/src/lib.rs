@@ -302,7 +302,9 @@ impl Supervisor {
         }
     }
 
-    fn stopped(&self) -> bool {
+    /// A stop source is engaged, or a stop-on-silence source was silent at
+    /// the latest tick.
+    pub fn stopped(&self) -> bool {
         self.silence_stop || self.stops.iter().any(|s| s.engaged)
     }
 

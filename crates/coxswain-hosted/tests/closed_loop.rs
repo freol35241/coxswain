@@ -715,8 +715,9 @@ fn regained_conn_does_not_resume_an_old_setpoint() {
     assert_eq!(h.step().directive.setpoint, north(0.8));
 }
 
-/// D-040: a stop ends the holder's setpoint. Releasing the stop and arming
-/// do not bring it back, whether or not a tick saw the stop.
+/// D-040: a stop ends the holder's setpoint, and one sent under the stop is
+/// dropped. Releasing the stop and arming bring back neither, whether or not
+/// a tick saw the stop.
 #[test]
 fn stop_ends_the_setpoint() {
     for ticked in [true, false] {
@@ -727,9 +728,10 @@ fn stop_ends_the_setpoint() {
 
         h.core.stop_report(StopSource::Rc, true, h.sim.now());
         if ticked {
-            // Still streaming under the stop.
-            h.core.set_setpoint(TELEOP, north(1.0));
             assert_eq!(h.step().directive.arming, ArmingState::Disarmed);
+            // Still streaming, in the same loop pass as the release: the
+            // hosted loop drains the bus before the RC link.
+            h.core.set_setpoint(TELEOP, north(1.0));
         }
         h.core.stop_report(StopSource::Rc, false, h.sim.now());
         h.core.arm(TELEOP).unwrap();
@@ -737,6 +739,9 @@ fn stop_ends_the_setpoint() {
         assert_eq!(out.directive.conn, ConnState::Held(TELEOP));
         assert_eq!(out.directive.arming, ArmingState::Armed);
         assert_eq!(out.directive.setpoint, Setpoint::Idle);
+
+        h.core.set_setpoint(TELEOP, north(0.8));
+        assert_eq!(h.step().directive.setpoint, north(0.8));
     }
 }
 

@@ -143,6 +143,9 @@ Bring-up transports per D-021. Chosen for time-to-water, superseded in Phase 7.
       the contract for manual helm (D-025).
 - [x] RC claimant adapter: transmitter switch to claimant verbs, sticks to
       direct effort setpoints.
+- [ ] RC arming: the RC adapter has no arm event, so a disarmed vessel held by
+      RC cannot be armed without a bus claimant (D-040). Decide the gesture
+      (a switch, or a stick hold) and declare it in the manifest.
 - [x] CRSF real baud: the hosted termios path sets standard POSIX bauds
       only; 420000 needs termios2/BOTHER. Ptys mask this (hardware.md gap).
 - [x] Power monitoring input path for the hosted real-serial mode; the

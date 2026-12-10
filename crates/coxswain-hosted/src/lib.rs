@@ -153,9 +153,11 @@ impl Core {
         self.power = p;
     }
 
-    /// Latest-wins. Dropped unless `id` holds the conn now (D-040).
+    /// Latest-wins. Dropped unless `id` holds the conn now, and while
+    /// stopped (D-040): a stop released before the next tick would otherwise
+    /// leave a setpoint sent under it in force.
     pub fn set_setpoint(&mut self, id: ClaimantId, sp: Setpoint) {
-        if self.supervisor.conn() == ConnState::Held(id) {
+        if self.supervisor.conn() == ConnState::Held(id) && !self.supervisor.stopped() {
             self.setpoint = Some(sp);
         }
     }

@@ -1004,10 +1004,16 @@ reserved: nothing on the conn node claims it, so the bus is its only way in.
 This guards the conn-terminated takeover path (D-025), nothing more. Ids among
 bus claimants are still claims, as the network is trusted (D-034).
 
+Cost: only the holder arms and the RC adapter has no arm event, so a disarmed
+vessel held by RC cannot be armed. The operator drops takeover, a bus claimant
+takes the conn and arms, RC retakes. That needs something above the conn node
+alive. Before, a bus client could arm under RC's id. The way out is an arm
+event for RC (TASKS), not letting the bus speak as RC.
+
 **Old setpoints.** Setpoints were cached per claimant until it unregistered,
 so a claimant that lost the conn and regained it drove at once on whatever it
 last sent, however old. Now only a setpoint received while its sender holds
-the conn counts, and a grant or a stop clears it. Until the new holder's first
+the conn and nothing is stopped counts, and a grant or a stop clears it. Until the new holder's first
 setpoint an armed vessel gets `Idle`, one stream period for a claimant already
 streaming. Keelson's rule 8 (a displaced order never resumes by itself) asks
 the same.

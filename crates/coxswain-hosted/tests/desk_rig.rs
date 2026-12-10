@@ -1201,6 +1201,14 @@ fn rc_authority_rig() {
         rpc("request_conn", || teleop.request_conn()),
         ConnReplyResult::Ok
     );
+    // The binary reserves the manifest's RC id (D-040): the bus cannot speak
+    // as RC.
+    let rc_session = zenoh::open(client_config(&endpoint)).wait().unwrap();
+    let fake_rc = ClaimantClient::new(rc_session, "keelson", "cx-desk-rig-01", ClaimantId(1));
+    assert_eq!(
+        rpc("request_conn as RC", || fake_rc.request_conn()),
+        ConnReplyResult::Reserved
+    );
     // Teleop heartbeats (an Idle setpoint stream) until RC takes over, so
     // the kill below meets a live holder that is not RC.
     let heartbeat_stop = Arc::new(AtomicBool::new(false));
