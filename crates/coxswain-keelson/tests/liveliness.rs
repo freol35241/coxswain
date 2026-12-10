@@ -44,7 +44,7 @@ fn live_tokens(session: &zenoh::Session) -> Vec<String> {
 fn vessel_and_claimant_advertise_per_keelson_0_6() {
     let session = isolated_session();
     let _telemetry = TelemetryPublisher::new(&session, BASE_PATH, ENTITY).unwrap();
-    let _command = CommandServer::new(&session, BASE_PATH, ENTITY).unwrap();
+    let _command = CommandServer::new(&session, BASE_PATH, ENTITY, &[]).unwrap();
     let prefix = format!("{BASE_PATH}/@v0/{ENTITY}");
 
     let tokens = live_tokens(&session);

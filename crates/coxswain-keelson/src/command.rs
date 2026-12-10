@@ -65,7 +65,16 @@ impl CommandServer {
     /// same token, so the vessel is discoverable with either open. No RPC
     /// interface token: that key is defined by interface and version, which
     /// waits for Keelson's conn interface (D-035).
-    pub fn new(session: &zenoh::Session, base_path: &str, entity_id: &str) -> Result<Self, Error> {
+    ///
+    /// `reserved` are the claimants that live on the conn node. Nothing on
+    /// the bus may speak as one (D-040): their RPCs are refused and their
+    /// setpoints dropped here, before either can count as a heartbeat.
+    pub fn new(
+        session: &zenoh::Session,
+        base_path: &str,
+        entity_id: &str,
+        reserved: &[ClaimantId],
+    ) -> Result<Self, Error> {
         let (tx, events) = mpsc::channel();
 
         type EventFn = fn(ClaimantId) -> ConnEvent;
@@ -81,9 +90,13 @@ impl CommandServer {
         for (procedure, event) in procedures {
             let key = keys::rpc_key(base_path, entity_id, procedure, COXSWAIN);
             let tx = tx.clone();
+            let reserved = reserved.to_vec();
             let queryable = session
                 .declare_queryable(key)
                 .callback(move |query| match decode_conn_request(&query) {
+                    Ok(id) if reserved.contains(&id) => {
+                        send_reply(&query, ConnReplyResult::Reserved);
+                    }
                     Ok(id) => {
                         // Send failure means the endpoint is gone; the query
                         // then times out on the claimant side.
@@ -97,15 +110,17 @@ impl CommandServer {
         }
 
         let setpoint_key = keys::pubsub_key(base_path, entity_id, subject::SETPOINT, "*");
+        let reserved = reserved.to_vec();
         let setpoint_sub = session
             .declare_subscriber(setpoint_key)
             .callback(move |sample| {
                 // Malformed setpoints are dropped: they carry no authority
                 // and a heartbeat only counts when it parses.
-                if let Ok(event) =
+                if let Ok((id, sp)) =
                     decode_setpoint_sample(sample.key_expr().as_str(), &sample.payload().to_bytes())
+                    && !reserved.contains(&id)
                 {
-                    let _ = tx.send((event, None));
+                    let _ = tx.send((ConnEvent::Setpoint(id, sp), None));
                 }
             })
             .wait()?;
@@ -150,13 +165,13 @@ fn decode_conn_request(query: &Query) -> Result<ClaimantId, Error> {
     Ok(ClaimantId(id))
 }
 
-fn decode_setpoint_sample(key: &str, payload: &[u8]) -> Result<ConnEvent, Error> {
+fn decode_setpoint_sample(key: &str, payload: &[u8]) -> Result<(ClaimantId, Setpoint), Error> {
     let source_id = key.rsplit('/').next().unwrap_or("");
     let claimant = keys::parse_claimant_source_id(source_id)
         .ok_or(Error::Protocol("setpoint source_id is not a claimant"))?;
     let (_enclosed_at, inner) = open(payload)?;
     let msg = pb::SetpointMsg::decode(inner.as_slice())?;
-    Ok(ConnEvent::Setpoint(claimant, setpoint_from_proto(&msg)?))
+    Ok((claimant, setpoint_from_proto(&msg)?))
 }
 
 fn send_reply(query: &Query, result: ConnReplyResult) {

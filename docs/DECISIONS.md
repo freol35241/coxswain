@@ -990,6 +990,28 @@ as the heading setpoint, and the rate as `yaw_rate_degps_setpoint` under
 `coxswain/guidance`. That subject is not registered at the pinned
 0.6.0-pre.19, so it is coxswain-specific until it is.
 
+## D-040: The RC claimant is not claimable from the bus; a grant starts without a setpoint
+
+Status: accepted. Two defects found reading keelson #489 (control ownership)
+against this repo.
+
+**RC's identity.** The adapter took any claimant id the bus sent. A bus client
+using `[rc.claimant]`'s id preempted at RC's priority, and its setpoints
+counted as RC's heartbeat, hiding a lost RC link. The adapter now refuses that
+id: `RESERVED` on the conn RPCs, setpoints dropped. It is reserved whenever the
+manifest declares it, whether or not the link is open. `AUTONOMY` is not
+reserved: nothing on the conn node claims it, so the bus is its only way in.
+This guards the conn-terminated takeover path (D-025), nothing more. Ids among
+bus claimants are still claims, as the network is trusted (D-034).
+
+**Old setpoints.** Setpoints were cached per claimant until it unregistered,
+so a claimant that lost the conn and regained it drove at once on whatever it
+last sent, however old. Now only a setpoint received while its sender holds
+the conn counts, and a grant or a stop clears it. Until the new holder's first
+setpoint an armed vessel gets `Idle`, one stream period for a claimant already
+streaming. Keelson's rule 8 (a displaced order never resumes by itself) asks
+the same.
+
 ## Open questions (not yet decided)
 
 - Fusion priority list vs explicit per-sensor noise parameters in the manifest

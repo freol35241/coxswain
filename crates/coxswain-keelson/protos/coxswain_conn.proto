@@ -32,6 +32,9 @@ message ConnReply {
     REFUSED_STOP = 11;
     // The claimant is pre-registered and cannot unregister (D-038).
     PERMANENT = 12;
+    // The id belongs to a claimant on the conn node, which nothing on the
+    // bus may speak as (D-040).
+    RESERVED = 13;
   }
   Result result = 1;
 }
