@@ -238,7 +238,7 @@ this before freezing far-end firmware.
       - [x] Groundwork: protos at keelson #489, interface keys and tokens,
             typed errors, the `caller` attachment.
       - [x] `emergency_stop/v1` as a second stop source.
-      - [ ] Orders and streams in the core.
+      - [x] Orders and streams in the core; schema 11 starts here.
       - [ ] `control_ownership/v1`, `vehicle_lifecycle/v1`,
             `vehicle_control/v1`, `vehicle_navigation/v1`; schema 11; the old
             conn RPCs and `pubsub/setpoint/*` removed.

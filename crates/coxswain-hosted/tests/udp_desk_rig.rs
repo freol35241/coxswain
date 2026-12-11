@@ -121,7 +121,7 @@ fn hdt_sentence(heading_deg: f64) -> String {
 /// listen port, chosen fresh per test.
 const MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-udp-rig-01"
 name           = "UDP Desk Rig"
 revision       = 1
@@ -164,6 +164,7 @@ heading = ["heading_main"]
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v               = 12.4

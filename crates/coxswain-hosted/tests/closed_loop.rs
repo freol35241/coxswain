@@ -16,7 +16,7 @@ use coxswain_contract::{
     SensorConfig, SensorId, SensorRole, Setpoint, StopSource, SupervisorConfig, Timestamp,
     VesselConfig,
 };
-use coxswain_hosted::{ArmError, Core, FailsafeCause, TickOutput};
+use coxswain_hosted::{ArmError, Core, FailsafeCause, HelmError, TickOutput};
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
@@ -96,6 +96,7 @@ fn config(geofence: GeofenceConfig) -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: Duration::from_secs(3),
             low_voltage_v: 12.4,
@@ -318,7 +319,7 @@ fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
 fn reference_only_while_armed() {
     let mut h = Harness::new(no_fence());
     h.connect();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
     assert_eq!(h.step().reference, GuidanceReference::default());
     h.core.arm(TELEOP).unwrap();
     let out = h.step();
@@ -338,7 +339,7 @@ fn reference_only_while_armed() {
 fn claimant_lost_revokes_and_holds() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
 
     let mut last_hb = h.t();
     let mut detection: Option<(f64, (f64, f64))> = None;
@@ -391,7 +392,7 @@ fn claimant_lost_revokes_and_holds() {
 fn position_degraded_coasts_and_recovers() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
 
     let mut t_engage: Option<f64> = None;
     let mut t_clear: Option<f64> = None;
@@ -448,7 +449,7 @@ fn position_degraded_coasts_and_recovers() {
 fn critical_voltage_forces_disarm() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
 
     let mut first_after_sag = true;
     let mut arm_refused = false;
@@ -506,7 +507,7 @@ fn geofence_hold_contains_the_vessel() {
         ring: BoundedList::from_slice(&ring).unwrap(),
     });
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
 
     let mut t_cross: Option<f64> = None;
     let mut t_latch: Option<f64> = None;
@@ -569,7 +570,7 @@ fn low_voltage_reports_but_does_not_stop() {
     h.sim.set_voltage(13.0);
     h.step(); // refresh the supervisor's cached voltage
     h.core.arm(TELEOP).unwrap();
-    h.core.set_setpoint(TELEOP, north(1.5));
+    h.core.order(TELEOP, north(1.5)).unwrap();
 
     let mut max_surge_before_sag = f64::MIN;
     let mut min_surge_after = f64::MAX;
@@ -612,12 +613,14 @@ fn d008_rehearsal_holds_without_claimants() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
     let station = (20.0, 0.0);
-    h.core.set_setpoint(
-        TELEOP,
-        Setpoint::StationKeep {
-            position: h.frame.to_geo(station.0, station.1),
-        },
-    );
+    h.core
+        .order(
+            TELEOP,
+            Setpoint::StationKeep {
+                position: h.frame.to_geo(station.0, station.1),
+            },
+        )
+        .unwrap();
 
     let mut held = true;
     let mut max_final_dist = 0.0_f64;
@@ -664,7 +667,7 @@ fn d008_rehearsal_holds_without_claimants() {
 fn higher_priority_claimant_preempts_conn_cleanly() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.0));
+    h.core.order(TELEOP, north(1.0)).unwrap();
     let out = h.step();
     assert_eq!(out.directive.conn, ConnState::Held(TELEOP));
     assert_eq!(out.directive.arming, ArmingState::Armed);
@@ -672,7 +675,7 @@ fn higher_priority_claimant_preempts_conn_cleanly() {
     let now = h.sim.now();
     h.core.register(RC, now).unwrap();
     h.core.request_conn(RC, now).unwrap();
-    h.core.set_setpoint(RC, north(0.0));
+    h.core.order(RC, north(0.0)).unwrap();
 
     let out = h.step();
     assert_eq!(out.directive.conn, ConnState::Held(RC));
@@ -686,22 +689,22 @@ fn higher_priority_claimant_preempts_conn_cleanly() {
     assert_eq!(out.directive.conn, ConnState::Held(RC));
 }
 
-/// D-040: a regained conn starts without a setpoint. The one the claimant
-/// had before it was preempted must not drive, nor one that arrived while
-/// another held the conn.
+/// D-041: an order outlives a change of holder, until the new holder steers.
+/// A conn given up takes the order with it, and one sent while another held
+/// the conn never counts.
 #[test]
-fn regained_conn_does_not_resume_an_old_setpoint() {
+fn an_order_outlives_its_holder_but_not_the_conn() {
     let mut h = Harness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.0));
+    h.core.order(TELEOP, north(1.0)).unwrap();
     assert_eq!(h.step().directive.setpoint, north(1.0));
 
     let now = h.sim.now();
     h.core.register(RC, now).unwrap();
     h.core.request_conn(RC, now).unwrap();
-    assert_eq!(h.step().directive.setpoint, Setpoint::Idle);
-    h.core.set_setpoint(RC, north(0.5));
-    h.core.set_setpoint(TELEOP, north(1.0));
+    assert_eq!(h.step().directive.setpoint, north(1.0));
+    h.core.order(RC, north(0.5)).unwrap();
+    assert_eq!(h.core.order(TELEOP, north(1.0)), Err(HelmError::NotHolder));
     assert_eq!(h.step().directive.setpoint, north(0.5));
 
     h.core.release_conn(RC).unwrap();
@@ -711,19 +714,19 @@ fn regained_conn_does_not_resume_an_old_setpoint() {
     assert_eq!(out.directive.arming, ArmingState::Armed);
     assert_eq!(out.directive.setpoint, Setpoint::Idle);
 
-    h.core.set_setpoint(TELEOP, north(0.8));
+    h.core.order(TELEOP, north(0.8)).unwrap();
     assert_eq!(h.step().directive.setpoint, north(0.8));
 }
 
-/// D-040: a stop ends the holder's setpoint, and one sent under the stop is
-/// dropped. Releasing the stop and arming bring back neither, whether or not
+/// D-041: a stop ends the order in force, and one sent under the stop is
+/// refused. Releasing the stop and arming bring back neither, whether or not
 /// a tick saw the stop.
 #[test]
-fn stop_ends_the_setpoint() {
+fn stop_ends_the_order() {
     for ticked in [true, false] {
         let mut h = Harness::new(no_fence());
         h.bring_up();
-        h.core.set_setpoint(TELEOP, north(1.0));
+        h.core.order(TELEOP, north(1.0)).unwrap();
         assert_eq!(h.step().directive.setpoint, north(1.0));
 
         h.core.stop_report(StopSource::Rc, true, h.sim.now());
@@ -731,7 +734,7 @@ fn stop_ends_the_setpoint() {
             assert_eq!(h.step().directive.arming, ArmingState::Disarmed);
             // Still streaming, in the same loop pass as the release: the
             // hosted loop drains the bus before the RC link.
-            h.core.set_setpoint(TELEOP, north(1.0));
+            assert_eq!(h.core.order(TELEOP, north(1.0)), Err(HelmError::Stopped));
         }
         h.core.stop_report(StopSource::Rc, false, h.sim.now());
         h.core.arm(TELEOP).unwrap();
@@ -740,7 +743,7 @@ fn stop_ends_the_setpoint() {
         assert_eq!(out.directive.arming, ArmingState::Armed);
         assert_eq!(out.directive.setpoint, Setpoint::Idle);
 
-        h.core.set_setpoint(TELEOP, north(0.8));
+        h.core.order(TELEOP, north(0.8)).unwrap();
         assert_eq!(h.step().directive.setpoint, north(0.8));
     }
 }
@@ -759,7 +762,7 @@ fn stop_ends_the_setpoint() {
 fn underactuated_claimant_lost_enters_drift_hold() {
     let mut h = UnderactuatedHarness::new(no_fence());
     h.bring_up();
-    h.core.set_setpoint(TELEOP, north(1.2));
+    h.core.order(TELEOP, north(1.2)).unwrap();
 
     let mut last_hb = h.t();
     let mut detection: Option<(f64, (f64, f64))> = None;

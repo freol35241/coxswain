@@ -20,7 +20,7 @@ use std::time::{Instant, SystemTime};
 
 use coxswain_contract::{
     ClaimantId, EffectorKind, GeoPoint, License, Measurement, ModelParams, PowerStatus, SensorId,
-    SensorRole, Setpoint, StopSource, Timestamp, VesselState,
+    SensorRole, StopSource, Timestamp, VesselState,
 };
 use coxswain_crsf::{FrameReader, ParseOutcome};
 use coxswain_cyphal::{NodeId, Priority, SubjectId};
@@ -30,8 +30,8 @@ use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_drivers::rc::{self, RcAdapter};
 use coxswain_hosted::{
-    ArmError, ClaimError, ConnCause, ConnChange, ConnWatch, Core, FailsafeCause, TickOutput,
-    Trigger,
+    ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, FailsafeCause,
+    TickOutput, Trigger,
 };
 use coxswain_keelson::{
     CommandServer, ConnEvent, ConnEventCause, ConnReplyResult, EmergencyLatch, Event, Failsafe,
@@ -812,8 +812,8 @@ fn build_cyphal_backend(
 /// Applies one parsed CRSF frame's events to the core. Kill is a stop
 /// source (D-037): its level goes to the supervisor on every channel frame,
 /// which disarms whoever holds the conn. Takeover maps to
-/// request/release_conn and Effort doubles as both the setpoint and the
-/// claimant heartbeat (D-025); the adapter only emits those when `[rc]`
+/// request/release_conn and Effort is the RC claimant's streams, which are
+/// also its heartbeat (D-025, D-041); the adapter only emits those when `[rc]`
 /// declares a claimant, so `rc_id` is `None` exactly when they cannot occur.
 fn apply_rc_events(
     core: &mut Core,
@@ -838,10 +838,14 @@ fn apply_rc_events(
                 Some(Trigger::Release)
             }
             (rc::Event::Effort(demand), Some(id)) => {
-                core.set_setpoint(id, Setpoint::DirectEffort(demand));
-                // The Effort stream doubles as the RC claimant's heartbeat,
-                // same convention as a Keelson setpoint stream.
-                let _ = core.heartbeat(id, now);
+                // The manifest connects the sticks, not an act, so they act
+                // again after a stop without being asked (D-041). Refused
+                // unless RC holds the conn and nothing is stopped.
+                if !core.connected(id) {
+                    let _ = core.connect(id, Axes::ALL, now);
+                }
+                core.sample(id, Axis::Surge, demand.surge_n, now);
+                core.sample(id, Axis::Yaw, demand.yaw_nm, now);
                 None
             }
             (_, None) => None,
@@ -1556,7 +1560,8 @@ fn run() -> Result<(), String> {
                 ConnEvent::Arm(id) => (arm_reply(core.arm(id)), Some(Trigger::Arm)),
                 ConnEvent::Disarm(id) => (arm_reply(core.disarm(id)), Some(Trigger::Disarm)),
                 ConnEvent::Setpoint(id, sp) => {
-                    core.set_setpoint(id, sp);
+                    // Refused unless the sender holds the conn.
+                    let _ = core.order(id, sp);
                     // The setpoint stream doubles as the claimant heartbeat;
                     // an unregistered sender's beat carries no authority.
                     let _ = core.heartbeat(id, now);

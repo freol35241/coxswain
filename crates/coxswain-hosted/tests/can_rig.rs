@@ -430,7 +430,7 @@ impl Drop for FrameSender {
 
 const MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-can-rig-01"
 name           = "CAN Desk Rig"
 revision       = 1
@@ -475,6 +475,7 @@ model = "constant_velocity"
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.4

@@ -165,6 +165,7 @@ fn config() -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::Autonomy,
             position_degraded_after: Duration::from_secs(3),
             low_voltage_v: 12.4,
@@ -336,20 +337,18 @@ pub fn run<F: FnMut(usize, &Record)>(mut emit: F) {
         if i == 0 {
             // Seed the supervisor's tick cache before the first arm attempt;
             // arm() refuses to run blind (no cached tick).
-            let _ = supervisor.tick(t, &health, Some(&state), &power, None);
+            let _ = supervisor.tick(t, &health, Some(&state), &power);
             let _ = supervisor.arm(AUTONOMY);
         }
 
-        let directive = supervisor.tick(
-            t,
-            &health,
-            Some(&state),
-            &power,
-            Some(Setpoint::HeadingSpeed {
+        let _ = supervisor.order(
+            AUTONOMY,
+            Setpoint::HeadingSpeed {
                 heading_rad: SETPOINT_HEADING_RAD,
                 speed_mps: SETPOINT_SPEED_MPS,
-            }),
+            },
         );
+        let directive = supervisor.tick(t, &health, Some(&state), &power);
         let force = guidance.tick(&directive.setpoint, &state);
         tau = force;
 

@@ -7,7 +7,7 @@ use coxswain_manifest::{BusKind, CompileError, EffectorOutput, ValidateError};
 
 const SIL: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-sil-01"
 name           = "SIL Rig"
 revision       = 1
@@ -67,6 +67,7 @@ heading = ["heading_main"]
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.4
@@ -77,7 +78,7 @@ critical_voltage_v         = 11.8
 /// carries an enrichment sensor only, which does not touch the promise.
 const ENRICHMENT_ONLY: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-enrich-01"
 name           = "Enrichment Over Keelson"
 revision       = 1
@@ -123,6 +124,7 @@ gnss  = ["gnss_main"]
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.4

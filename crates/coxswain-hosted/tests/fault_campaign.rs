@@ -208,6 +208,7 @@ fn config(seed: u64) -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: POSITION_DEGRADED_AFTER,
             low_voltage_v: 12.4,
@@ -351,7 +352,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
         for (i, &id) in claimants.iter().enumerate() {
             if registered[i] && rng.chance(odds::SETPOINT) {
                 let sp = random_setpoint(&mut rng);
-                core.set_setpoint(id, sp);
+                let _ = core.order(id, sp);
                 events.push(format!("setpoint({id:?}) = {sp:?}"));
             }
         }

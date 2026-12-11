@@ -101,6 +101,12 @@ pub enum ValidateError {
     /// D-025: two `[[claimant]]` entries declare the same runtime
     /// `ClaimantId`.
     DuplicateClaimantId(u16),
+    /// Zero would make every stream stale, and past `claimant_heartbeat_ms`
+    /// the owner is lost first (D-041).
+    StreamStaleOutOfRange {
+        stream_stale_ms: u64,
+        claimant_heartbeat_ms: u64,
+    },
     /// D-029: a manifest declares actuation with both `[[effector]]` and
     /// `[[actuator_node]]`. They are mutually exclusive: an allocator vessel
     /// declares effectors, a direct-drive vessel declares actuator nodes.
@@ -351,6 +357,14 @@ impl std::fmt::Display for ValidateError {
             Self::DuplicateBusId(id) => write!(f, "duplicate bus id {id:?}"),
             Self::DuplicateSensorId(id) => write!(f, "duplicate sensor id {id:?}"),
             Self::DuplicateActuatorId(id) => write!(f, "duplicate actuator_node id {id:?}"),
+            Self::StreamStaleOutOfRange {
+                stream_stale_ms,
+                claimant_heartbeat_ms,
+            } => write!(
+                f,
+                "stream_stale_ms {stream_stale_ms} must be above 0 and at most \
+                 claimant_heartbeat_ms {claimant_heartbeat_ms}"
+            ),
             Self::DuplicateClaimantId(id) => write!(f, "duplicate claimant id {id}"),
             Self::ActuationDoublyDeclared => {
                 write!(
@@ -895,8 +909,19 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
         )?,
     };
 
+    let (stream_stale_ms, claimant_heartbeat_ms) = (
+        m.supervisor.stream_stale_ms,
+        m.supervisor.claimant_heartbeat_ms,
+    );
+    if stream_stale_ms == 0 || stream_stale_ms > claimant_heartbeat_ms {
+        return Err(ValidateError::StreamStaleOutOfRange {
+            stream_stale_ms,
+            claimant_heartbeat_ms,
+        });
+    }
     let supervisor = SupervisorConfig {
-        claimant_heartbeat: Duration::from_millis(m.supervisor.claimant_heartbeat_ms),
+        claimant_heartbeat: Duration::from_millis(claimant_heartbeat_ms),
+        stream_stale_after: Duration::from_millis(stream_stale_ms),
         conn_grant_default: match m.supervisor.conn_grant_default {
             ConnGrantToml::None => ConnGrantDefault::None,
             ConnGrantToml::Autonomy => ConnGrantDefault::Autonomy,

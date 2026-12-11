@@ -1044,7 +1044,7 @@ it; until then the network is trusted, D-034). The manifest declares each one:
 - `[[claimant]] may_reset`, who may clear a stop. A manifest that declares a
   caller must give it to at least one. With no caller declared anyone may
   reset, which is Keelson's rule.
-- `[failsafe] stream_stale_ms`, when a connected stream counts as stale. At
+- `[supervisor] stream_stale_ms`, when a connected stream counts as stale. At
   most `claimant_heartbeat_ms`, or the owner would be lost first.
 
 Declared callers are registered at boot and stay registered, so D-038's
@@ -1115,7 +1115,9 @@ let a client that may own a control group declare one.
 - A stream (`vehicle_control/v1` axes, RC sticks) belongs to the holder that
   connected it. A grant with a mapping keeps the previous output until the
   new stream's first sample, for at most `stream_stale_ms`. A stale stream is
-  neutral.
+  neutral. Orders are refused while streams are connected: the holder
+  disconnects them first, so an order never takes the helm out of someone's
+  hands unasked. Keelson leaves this open.
 
 This replaces D-040's rule that every grant starts without a setpoint. Its
 purpose stands: nothing a station sent before losing the conn comes back.
