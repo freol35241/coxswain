@@ -1,15 +1,16 @@
-# Coxswain Vessel Manifest: Schema Draft v0.11
+# Coxswain Vessel Manifest: Schema Draft v0.12
 
 The manifest is the per-vessel statement of what exists, where it terminates, and what
 the estimator is licensed to trust. It is authored as TOML, validated and compiled
 host-side to a signed, CRC-protected binary blob (postcard), and written to an A/B flash
 region on the conn node during commissioning. The firmware treats it as pure data.
 
-Doc revision is v0.11. The wire-facing `manifest.schema_version` bumps 9 -> 10
-for `[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
+Doc revision is v0.12. The wire-facing `manifest.schema_version` bumps 10 -> 11
+for `[supervisor] stream_stale_ms` (D-041). Version 10 added
+`[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
 declared stop source with a required `stop_on_silence` and moved the RC
-claimant to an optional `[rc.claimant]` (D-037). Both change the compiled blob
-layout. A reader rejects a blob of any other schema_version outright rather
+claimant to an optional `[rc.claimant]` (D-037). All three change the compiled
+blob layout. A reader rejects a blob of any other schema_version outright rather
 than mis-parsing it, same doctrine as every prior bump.
 
 Design rules encoded in this schema:
@@ -42,7 +43,7 @@ Design rules encoded in this schema:
 # ============================================================
 
 [manifest]
-schema_version = 10         # firmware refuses unknown major versions
+schema_version = 11         # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 # keelson_base_path = "keelson"  # optional; the vessel's Keelson key prefix
                                  # with vessel_id as the entity (D-038)
@@ -285,6 +286,7 @@ n_r       = -110.0
 
 [supervisor]
 claimant_heartbeat_ms   = 1000    # remote claimant staleness bound
+stream_stale_ms         = 500     # a silent stream (RC sticks) goes neutral
 conn_grant_default      = "none"  # none | autonomy: who may hold conn at boot
 position_degraded_after_ms = 3000 # GNSS silence before degraded mode
 low_voltage_v           = 12.4
@@ -439,6 +441,7 @@ max_yaw_nm         = 60.0
   bus `node_id`, and Cyphal effector nodes together (D-029); Cyphal node ids and
   subject ids are within the wire ranges (`node_id` <= 127, `subject` <= 8191)
 - No duplicate claimant ids in `[[claimant]]` (D-025)
+- `supervisor.stream_stale_ms` is at least 200 and at most `claimant_heartbeat_ms` (D-041)
 - Effectors and `[[actuator_node]]` are not both present: they are mutually
   exclusive actuation declarations (D-029)
 - Schema version compatible with target firmware version

@@ -3,7 +3,7 @@
 # ============================================================
 
 [manifest]
-schema_version = 10          # firmware refuses unknown major versions
+schema_version = 11          # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 name           = "Example"
 revision       = 7          # monotonically increasing per vessel
@@ -242,6 +242,7 @@ n_r       = -110.0
 
 [supervisor]
 claimant_heartbeat_ms   = 1000    # remote claimant staleness bound
+stream_stale_ms         = 500     # a silent stream (RC sticks) goes neutral
 conn_grant_default      = "none"  # none | autonomy: who may hold conn at boot
 position_degraded_after_ms = 3000 # GNSS silence before degraded mode
 low_voltage_v           = 12.4

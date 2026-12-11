@@ -172,7 +172,7 @@ fn origin() -> GeoPoint {
 /// self-documenting without inventing a second indirection just for tests.
 const MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-desk-rig-01"
 name           = "Desk Rig"
 revision       = 1
@@ -294,6 +294,7 @@ n_r       = -110.0
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v               = 12.4
@@ -324,7 +325,7 @@ fn build_blob() -> (Vec<u8>, String) {
 /// (this scenario only needs teleop's DirectEffort path).
 const RUDDERBOAT_MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-desk-rig-rudderboat-01"
 name           = "Desk Rig Rudderboat"
 revision       = 1
@@ -419,6 +420,7 @@ n_r       = -90.0
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v               = 12.0
@@ -934,6 +936,7 @@ impl Drop for PlantLoop {
 /// codebase.
 struct RcTransmitter {
     channels: Arc<Mutex<[u16; 16]>>,
+    silent: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -942,20 +945,29 @@ impl RcTransmitter {
     fn start(mut rc_master: File) -> Self {
         let channels = Arc::new(Mutex::new([RAW_CENTER; 16]));
         let stop = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
         let ch = Arc::clone(&channels);
+        let silenced = Arc::clone(&silent);
         let stopping = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             while !stopping.load(Ordering::Relaxed) {
                 let snapshot = *ch.lock().unwrap();
-                let _ = rc_master.write_all(&rc_channels_frame(&snapshot));
+                if !silenced.load(Ordering::Relaxed) {
+                    let _ = rc_master.write_all(&rc_channels_frame(&snapshot));
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
         Self {
             channels,
+            silent,
             stop,
             handle: Some(handle),
         }
+    }
+
+    fn set_silent(&self, silent: bool) {
+        self.silent.store(silent, Ordering::Relaxed);
     }
 
     fn set(&self, index: usize, us: u16) {
@@ -1138,7 +1150,11 @@ fn gnss_fusion_rig() {
 #[test]
 fn rc_authority_rig() {
     let tmp = make_tmp("rc");
-    let (blob, pubkey_hex) = build_blob();
+    // A long heartbeat, so that the sticks go stale well before RC is lost.
+    let (blob, pubkey_hex) = compile_and_sign(&MANIFEST_TEMPLATE.replace(
+        "claimant_heartbeat_ms      = 1000",
+        "claimant_heartbeat_ms      = 5000",
+    ));
     let blob_path = tmp.0.join("desk-rig.cxmanifest");
     std::fs::write(&blob_path, &blob).unwrap();
 
@@ -1296,6 +1312,22 @@ fn rc_authority_rig() {
         surge_after > 0.05,
         "plant did not accelerate under RC effort"
     );
+
+    // RC goes silent: the sticks go neutral long before RC loses the conn,
+    // and act again when it returns (D-041).
+    let silent_at = Instant::now();
+    rc.set_silent(true);
+    wait_for_cxout(&plant, Duration::from_secs(3), |us0, us1| {
+        us0 == PWM_US_CENTER && us1 == PWM_US_CENTER
+    });
+    println!(
+        "rc authority: $CXOUT centered {} ms after RC went silent",
+        silent_at.elapsed().as_millis()
+    );
+    rc.set_silent(false);
+    wait_for_cxout(&plant, Duration::from_secs(3), |us0, us1| {
+        us0 > PWM_US_CENTER && us1 > PWM_US_CENTER
+    });
 
     // Kill switch: disarm within a bounded number of ticks, $CXOUT drops to
     // the calibrated zero-demand microseconds (center). `$CXOUT` is the

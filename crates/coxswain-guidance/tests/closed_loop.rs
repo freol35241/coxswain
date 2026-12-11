@@ -44,6 +44,7 @@ fn config() -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_millis(500),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: Duration::from_secs(2),
             low_voltage_v: 11.5,

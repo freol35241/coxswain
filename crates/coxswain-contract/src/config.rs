@@ -180,6 +180,10 @@ pub const MAX_STOP_SOURCES: usize = 2;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SupervisorConfig {
     pub claimant_heartbeat: Duration,
+    /// When a connected stream's silence turns its axis neutral (D-041). At
+    /// most `claimant_heartbeat`, at which its owner is lost; the manifest
+    /// compiler checks.
+    pub stream_stale_after: Duration,
     pub conn_grant_default: ConnGrantDefault,
     pub position_degraded_after: Duration,
     pub low_voltage_v: f64,

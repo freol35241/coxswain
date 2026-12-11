@@ -421,6 +421,7 @@ pub struct GeofenceToml {
 #[serde(deny_unknown_fields)]
 pub struct SupervisorToml {
     pub claimant_heartbeat_ms: u64,
+    pub stream_stale_ms: u64,
     pub conn_grant_default: ConnGrantToml,
     pub position_degraded_after_ms: u64,
     pub low_voltage_v: f64,

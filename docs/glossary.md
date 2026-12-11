@@ -51,6 +51,9 @@ in DECISIONS.md; this file only fixes the vocabulary.
   requests the conn, arms, and streams setpoints, the stream doubling as its
   heartbeat. RC, teleoperation, and autonomy are claimants. Losing one is a
   supervisor event.
+- **Order, stream.** The two ways a claimant that holds the conn steers
+  (D-041). An order stands until replaced. A stream is connected, and counts
+  only while its samples arrive: RC sticks, a joystick.
 - **Stop source.** A declared input that can stop the vessel without holding
   the conn: while engaged, the vessel is disarmed whoever holds it and arming
   is refused (D-037). The RC kill channel is one, Keelson's emergency stop

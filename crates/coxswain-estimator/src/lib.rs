@@ -615,6 +615,7 @@ mod tests {
             },
             supervisor: SupervisorConfig {
                 claimant_heartbeat: Duration::from_secs(1),
+                stream_stale_after: Duration::from_millis(500),
                 conn_grant_default: ConnGrantDefault::None,
                 position_degraded_after: Duration::from_secs(3),
                 low_voltage_v: 12.4,

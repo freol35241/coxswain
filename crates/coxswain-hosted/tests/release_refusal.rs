@@ -15,7 +15,7 @@ const SEED: &[u8] = include_bytes!("../../coxswain-manifest/tests/test_key.seed"
 
 const SIL_MANIFEST: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-refusal-01"
 name           = "Release Refusal"
 revision       = 1
@@ -45,6 +45,7 @@ gnss  = ["gnss_main"]
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.4

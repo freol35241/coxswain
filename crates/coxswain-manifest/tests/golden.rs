@@ -46,7 +46,7 @@ fn example_compiles_and_roundtrips() {
     assert_eq!(manifest.vessel_id.as_str(), "example-vessel-01");
     assert_eq!(manifest.name.as_str(), "Example");
     assert_eq!(manifest.revision, 7);
-    assert_eq!(manifest.schema_version, 10);
+    assert_eq!(manifest.schema_version, 11);
     assert_eq!(manifest.buses.len(), 6);
     assert_eq!(manifest.sensors.len(), 7);
     assert_eq!(manifest.actuator_nodes.len(), 3);
@@ -466,15 +466,33 @@ fn rejects_inner_loop_on_udp_bus_outside_conn_segment() {
     ));
 }
 
-// Rule 10: schema_version must be 10. A prior-version manifest (schema_version
-// 9) is rejected outright now, same doctrine as every prior bump.
+// Rule 10: schema_version must be 11. A prior-version manifest (schema_version
+// 10) is rejected outright now, same doctrine as every prior bump.
 #[test]
 fn rejects_unknown_schema_version() {
-    let src = patched("schema_version = 10", "schema_version = 9");
+    let src = patched("schema_version = 11", "schema_version = 10");
     assert_eq!(
         expect_invalid(&src),
-        ValidateError::UnsupportedSchemaVersion(9)
+        ValidateError::UnsupportedSchemaVersion(10)
     );
+}
+
+// D-041: a stream goes stale before its owner is lost, and not at once.
+#[test]
+fn stream_stale_bounds() {
+    for (ms, ok) in [
+        (0, false),
+        (199, false),
+        (200, true),
+        (1000, true),
+        (1001, false),
+    ] {
+        let src = patched(
+            "stream_stale_ms         = 500",
+            &format!("stream_stale_ms = {ms}"),
+        );
+        assert_eq!(coxswain_manifest::compile(&src).is_ok(), ok, "{ms} ms");
+    }
 }
 
 // The Keelson base path defaults to Keelson's own (D-038).
@@ -596,10 +614,10 @@ fn wrong_magic_is_rejected() {
 #[test]
 fn wrong_header_version_is_rejected() {
     let mut blob = example_blob();
-    blob[4] = 11;
+    blob[4] = 12;
     assert_eq!(
         coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())),
-        Err(ReadError::BadVersion(11))
+        Err(ReadError::BadVersion(12))
     );
 }
 

@@ -29,7 +29,7 @@ use coxswain_contract::{
     ModelParams, PowerStatus, SensorConfig, SensorId, SensorRole, Setpoint, SupervisorConfig,
     Timestamp, VesselConfig,
 };
-use coxswain_hosted::Core;
+use coxswain_hosted::{Axes, Core};
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
 /// Counts heap allocations made while `ARMED` is set; wraps `System` (the
@@ -134,6 +134,7 @@ fn config() -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: Duration::from_secs(3),
             low_voltage_v: 12.4,
@@ -175,15 +176,16 @@ fn control_tick_allocates_nothing() {
         core.tick(sim.now());
     }
     core.register(TELEOP, sim.now()).unwrap();
-    core.request_conn(TELEOP, sim.now()).unwrap();
+    core.request_conn(TELEOP, Axes::NONE, sim.now()).unwrap();
     core.arm(TELEOP).unwrap();
-    core.set_setpoint(
+    core.order(
         TELEOP,
         Setpoint::HeadingSpeed {
             heading_rad: 0.0,
             speed_mps: 1.0,
         },
-    );
+    )
+    .unwrap();
 
     for _ in 0..20 {
         // Measurement generation is the simulator plant, not the control

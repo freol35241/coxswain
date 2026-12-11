@@ -50,7 +50,7 @@ use coxswain_contract::{
     HealthLevel, License, ModelParams, PowerStatus, SensorConfig, SensorId, SensorRole, Setpoint,
     SupervisorConfig, Timestamp, VesselConfig, VesselState,
 };
-use coxswain_hosted::{Core, FailsafeCause};
+use coxswain_hosted::{Axes, Core, FailsafeCause};
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
@@ -208,6 +208,7 @@ fn config(seed: u64) -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: POSITION_DEGRADED_AFTER,
             low_voltage_v: 12.4,
@@ -331,7 +332,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
                 // A request counts as a heartbeat whether or not it is
                 // granted (coxswain-supervisor::Supervisor::request_conn).
                 last_heartbeat[i] = Some(now);
-                if core.request_conn(id, now).is_ok() {
+                if core.request_conn(id, Axes::NONE, now).is_ok() {
                     request_conn_ok.push(id);
                     events.push(format!("request_conn({id:?}) ok"));
                 }
@@ -351,7 +352,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
         for (i, &id) in claimants.iter().enumerate() {
             if registered[i] && rng.chance(odds::SETPOINT) {
                 let sp = random_setpoint(&mut rng);
-                core.set_setpoint(id, sp);
+                let _ = core.order(id, sp);
                 events.push(format!("setpoint({id:?}) = {sp:?}"));
             }
         }

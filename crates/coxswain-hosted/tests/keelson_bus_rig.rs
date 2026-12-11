@@ -48,7 +48,7 @@ const SEED: &[u8] = include_bytes!("../../coxswain-manifest/tests/test_key.seed"
 /// keelson bus, plus an enrichment GNSS the estimator must ignore.
 const MANIFEST: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-sil-rig-01"
 name           = "Keelson Bus Rig"
 revision       = 1
@@ -124,6 +124,7 @@ n_r       = -90.0
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.0

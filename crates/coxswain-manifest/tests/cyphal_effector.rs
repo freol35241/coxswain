@@ -7,7 +7,7 @@ use coxswain_manifest::{CompileError, EffectorOutput, ValidateError};
 
 const CYPHAL: &str = r#"
 [manifest]
-schema_version = 10
+schema_version = 11
 vessel_id      = "cx-cyphal-01"
 name           = "Cyphal Effector Test"
 revision       = 1
@@ -70,6 +70,7 @@ model = "constant_velocity"
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
+stream_stale_ms = 500
 conn_grant_default         = "none"
 position_degraded_after_ms = 3000
 low_voltage_v              = 12.4
