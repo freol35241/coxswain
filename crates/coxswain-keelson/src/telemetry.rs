@@ -74,7 +74,7 @@ fn failsafe_detail(f: pb::Failsafe) -> &'static str {
 /// Keelson 0.6 §5.2: a static-capability source declares a subject token for
 /// each at session open, whether or not this vessel will ever produce it.
 /// tests/conformance.rs checks it against what the `put` calls below reach.
-const PUBLISHED_SUBJECTS: [&str; 18] = [
+const PUBLISHED_SUBJECTS: [&str; 19] = [
     subject::LOCATION_FIX,
     subject::HEADING_TRUE_NORTH_DEG,
     subject::YAW_RATE_DEGPS,
@@ -86,6 +86,7 @@ const PUBLISHED_SUBJECTS: [&str; 18] = [
     subject::APPARENT_WIND_SPEED_MPS,
     subject::APPARENT_WIND_ANGLE_DEG,
     subject::DEPTH_BELOW_TRANSDUCER_M,
+    subject::EMERGENCY_STOP_STATE,
     subject::ENTITY_HEALTH,
     subject::CONN_STATE,
     subject::CONN_EVENT,
@@ -638,6 +639,15 @@ impl TelemetryPublisher {
             failsafe: failsafe as i32,
         };
         self.put(subject::CONN_EVENT, COXSWAIN, seal(t_wall, &msg))
+    }
+
+    /// The emergency stop latch, on every change and with the 1 Hz status.
+    pub fn publish_emergency_stop(
+        &self,
+        t_wall: SystemTime,
+        state: &keelson::EmergencyStopState,
+    ) -> Result<(), Error> {
+        self.put(subject::EMERGENCY_STOP_STATE, COXSWAIN, seal(t_wall, state))
     }
 
     /// Coxswain-specific `conn_state` subject.

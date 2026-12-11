@@ -19,9 +19,11 @@ use zenoh::query::{Query, Queryable};
 
 use crate::ConnReplyResult;
 use crate::convert::{open, seal, setpoint_from_proto};
+use crate::emergency_stop::{self, EmergencyCall};
 use crate::error::{Error, or_abort};
 use crate::keys::{self, COXSWAIN, subject};
 use crate::proto::coxswain as pb;
+use crate::rpc;
 
 /// What a claimant asked for. Setpoints double as heartbeats.
 // The size skew is the contract Setpoint's inline waypoint list; the same
@@ -45,14 +47,21 @@ pub struct ReplyHandle {
     query: Query,
 }
 
-/// One claimant event and, for RPCs, the handle to answer it with.
-pub type Event = (ConnEvent, Option<ReplyHandle>);
+/// One command from the bus, in arrival order.
+#[allow(clippy::large_enum_variant)]
+pub enum Event {
+    /// A claimant event and, for RPCs, the handle to answer it with.
+    Conn(ConnEvent, Option<ReplyHandle>),
+    /// An emergency stop or its reset, from anyone (D-041).
+    Emergency(EmergencyCall),
+}
 
 pub struct CommandServer {
     events: Receiver<Event>,
     // Held so the declarations stay alive for the lifetime of the server.
     _queryables: Vec<Queryable<()>>,
     _setpoint_sub: Subscriber<()>,
+    _emergency_stop: rpc::Interface,
     _source_token: LivelinessToken,
 }
 
@@ -61,10 +70,11 @@ impl CommandServer {
     /// `@rpc/{conn_register,conn_request,conn_release,conn_unregister,vehicle_arm,vehicle_disarm}/coxswain`
     /// and a subscriber on `pubsub/setpoint/*`, then the source-level token
     /// for the `coxswain` producer, last, so presence implies the server can
-    /// already receive (Keelson 0.6 §5). The telemetry publisher declares the
-    /// same token, so the vessel is discoverable with either open. No RPC
-    /// interface token: that key is defined by interface and version, which
-    /// waits for Keelson's conn interface (D-035).
+    /// already receive (Keelson 0.6 §5). `emergency_stop/v1` is served beside
+    /// them, with its own token. The telemetry publisher declares the
+    /// same token, so the vessel is discoverable with either open. The
+    /// conn RPCs have no interface token: they go when control ownership
+    /// replaces them (D-041).
     ///
     /// `reserved` are the claimants that live on the conn node. Nothing on
     /// the bus may speak as one (D-040): their RPCs are refused and their
@@ -100,7 +110,7 @@ impl CommandServer {
                     Ok(id) => {
                         // Send failure means the endpoint is gone; the query
                         // then times out on the claimant side.
-                        let _ = tx.send((event(id), Some(ReplyHandle { query })));
+                        let _ = tx.send(Event::Conn(event(id), Some(ReplyHandle { query })));
                     }
                     // A malformed request never reaches the supervisor.
                     Err(_) => send_reply(&query, ConnReplyResult::Error),
@@ -111,6 +121,7 @@ impl CommandServer {
 
         let setpoint_key = keys::pubsub_key(base_path, entity_id, subject::SETPOINT, "*");
         let reserved = reserved.to_vec();
+        let setpoint_tx = tx.clone();
         let setpoint_sub = session
             .declare_subscriber(setpoint_key)
             .callback(or_abort(move |sample: zenoh::sample::Sample| {
@@ -120,10 +131,12 @@ impl CommandServer {
                     decode_setpoint_sample(sample.key_expr().as_str(), &sample.payload().to_bytes())
                     && !reserved.contains(&id)
                 {
-                    let _ = tx.send((ConnEvent::Setpoint(id, sp), None));
+                    let _ = setpoint_tx.send(Event::Conn(ConnEvent::Setpoint(id, sp), None));
                 }
             }))
             .wait()?;
+
+        let emergency_stop = emergency_stop::serve(session, base_path, entity_id, tx)?;
 
         let source_token = session
             .liveliness()
@@ -134,11 +147,12 @@ impl CommandServer {
             events,
             _queryables: queryables,
             _setpoint_sub: setpoint_sub,
+            _emergency_stop: emergency_stop,
             _source_token: source_token,
         })
     }
 
-    /// Drain pending claimant events without blocking. RPC events carry a
+    /// Drain pending events without blocking. RPC events carry a
     /// [`ReplyHandle`]; setpoints carry none.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out = Vec::new();

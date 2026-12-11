@@ -208,6 +208,34 @@ where
     })
 }
 
+/// Keelson requires a served interface to answer every procedure (§3.6).
+/// Checks `served` against the interface's proto, and that Keelson registers
+/// the interface for that proto's service.
+#[cfg(test)]
+pub(crate) fn assert_whole_interface(interface: &str, proto: &str, served: &[&str]) {
+    let word = |line: &str, keyword: &str| -> Option<String> {
+        let rest = line.trim().strip_prefix(keyword)?.trim_start();
+        rest.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .next()
+            .map(str::to_string)
+    };
+    let mut declared: Vec<String> = proto.lines().filter_map(|l| word(l, "rpc ")).collect();
+    let mut served: Vec<String> = served.iter().map(|s| s.to_string()).collect();
+    assert!(!declared.is_empty(), "no procedures found for {interface}");
+    declared.sort();
+    served.sort();
+    assert_eq!(served, declared, "{interface}");
+
+    let package = proto.lines().find_map(|l| word(l, "package ")).unwrap();
+    let service = proto.lines().find_map(|l| word(l, "service ")).unwrap();
+    let registered = include_str!("../protos/interfaces.yaml")
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| *name == interface)
+        .map(|(_, service)| service.trim());
+    assert_eq!(registered, Some(&*format!("{package}.{service}")));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,7 +10,7 @@ use coxswain_contract::{
     BodyVelocity, ClaimantId, GeoPoint, Pose, Setpoint, Timestamp, VesselState,
 };
 use coxswain_keelson::{
-    ClaimantClient, CommandServer, ConnEvent, ConnReplyResult, Observer, StateUpdate,
+    ClaimantClient, CommandServer, ConnEvent, ConnReplyResult, Event, Observer, StateUpdate,
     TelemetryPublisher,
 };
 use zenoh::Wait;
@@ -61,7 +61,10 @@ fn claimant_grant_flow_and_streams() {
     let loop_stop = stop.clone();
     let loop_thread = std::thread::spawn(move || {
         while !loop_stop.load(Ordering::Relaxed) {
-            for (event, handle) in command.poll() {
+            for event in command.poll() {
+                let Event::Conn(event, handle) = event else {
+                    continue;
+                };
                 match event {
                     ConnEvent::Setpoint(id, sp) => {
                         let _ = setpoint_tx.send((id, sp));
@@ -180,7 +183,10 @@ fn reserved_claimant_is_refused_from_the_bus() {
     let deadline = std::time::Instant::now() + RECV_TIMEOUT;
     while events.is_empty() {
         assert!(std::time::Instant::now() < deadline, "no setpoint arrived");
-        events.extend(command.poll().into_iter().map(|(event, _)| event));
+        events.extend(command.poll().into_iter().filter_map(|event| match event {
+            Event::Conn(event, _) => Some(event),
+            Event::Emergency(_) => None,
+        }));
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(events, [ConnEvent::Setpoint(ClaimantId(7), Setpoint::Idle)]);

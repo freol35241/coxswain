@@ -34,7 +34,8 @@ use coxswain_hosted::{
     Trigger,
 };
 use coxswain_keelson::{
-    CommandServer, ConnEvent, ConnEventCause, ConnReplyResult, Failsafe, TelemetryPublisher,
+    CommandServer, ConnEvent, ConnEventCause, ConnReplyResult, EmergencyLatch, Event, Failsafe,
+    TelemetryPublisher,
 };
 use coxswain_manifest::{BusKind, ChecksumMode, EffectorOutput, Nmea0183Quirks, SensorEntry};
 use coxswain_n2k::{DecodeError, FastPacketAssembler, Outcome};
@@ -1487,6 +1488,9 @@ fn run() -> Result<(), String> {
     // ports this profile now owns.
     let mut driver_error_logged = false;
 
+    let mut emergency = EmergencyLatch::new();
+    let mut emergency_published = None;
+
     let mut tick: u64 = 0;
     let mut prev_tick_start: Option<Instant> = None;
     let mut tick_max = Duration::ZERO;
@@ -1522,7 +1526,21 @@ fn run() -> Result<(), String> {
         // Claimant events first, so a setpoint sent before this tick steers
         // this tick.
         let mut conn_changes = Vec::new();
-        for (event, handle) in command.poll() {
+        for event in command.poll() {
+            let (event, handle) = match event {
+                Event::Conn(event, handle) => (event, handle),
+                Event::Emergency(call) => {
+                    if let Some(engaged) = emergency.handle(call) {
+                        core.stop_report(StopSource::External, engaged, now);
+                        conn_changes.extend(conn_watch.after(
+                            Trigger::Stop,
+                            core.conn(),
+                            core.arming(),
+                        ));
+                    }
+                    continue;
+                }
+            };
             let (result, trigger) = match event {
                 ConnEvent::Register(id) => (claim_reply(core.register(id, now)), None),
                 ConnEvent::RequestConn(id) => (
@@ -1841,6 +1859,18 @@ fn run() -> Result<(), String> {
             }
         }
 
+        // After every output above, so a stopper's confirmation means they
+        // were written.
+        emergency.answer_stops();
+        let stop_state = emergency.state();
+        if emergency_published.as_ref() != Some(&stop_state) {
+            publish(
+                telemetry.publish_emergency_stop(wall, &stop_state),
+                &mut publish_error_logged,
+            );
+            emergency_published = Some(stop_state);
+        }
+
         if let Some(state) = &out.state {
             publish(
                 telemetry.publish_state(
@@ -1887,6 +1917,10 @@ fn run() -> Result<(), String> {
                         std_sources: &std_sources,
                     },
                 ),
+                &mut publish_error_logged,
+            );
+            publish(
+                telemetry.publish_emergency_stop(wall, &emergency.state()),
                 &mut publish_error_logged,
             );
             publish(

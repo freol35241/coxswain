@@ -421,6 +421,7 @@ dependencies = [
  "coxswain-sim",
  "coxswain-supervisor",
  "libc",
+ "prost",
  "zenoh",
 ]
 

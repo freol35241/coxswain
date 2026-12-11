@@ -78,6 +78,8 @@ pub mod subject {
     /// keelson.TimestampedFloat, degrees per second, the rate of turn a turn
     /// order advances the heading reference at (D-039).
     pub const YAW_RATE_DEGPS_SETPOINT: &str = "yaw_rate_degps_setpoint";
+    /// keelson.EmergencyStopState (D-041).
+    pub const EMERGENCY_STOP_STATE: &str = "emergency_stop_state";
     /// keelson.EntityHealth.
     pub const ENTITY_HEALTH: &str = "entity_health";
     /// coxswain.SetpointMsg. Coxswain-specific; the stream doubles as the
@@ -234,6 +236,10 @@ mod tests {
         ),
         (subject::HEADING_ACCURACY_DEG, Some(FLOAT)),
         (subject::BATTERY_VOLTAGE_V, Some(FLOAT)),
+        (
+            subject::EMERGENCY_STOP_STATE,
+            Some("keelson.EmergencyStopState"),
+        ),
         (subject::ENTITY_HEALTH, Some("keelson.EntityHealth")),
         (subject::YAW_RATE_ACCURACY_DEGPS, None),
         (subject::SPEED_OVER_GROUND_ACCURACY_KNOTS, None),
