@@ -1,14 +1,13 @@
 //! Keelson key expressions. Conventions per RISE-Maritime/keelson
-//! 0.6.0-pre.19 (docs/protocol-specification.md):
+//! at the vendored commit (protos/README.md; docs/protocol-specification.md):
 //! `{base_path}/@v0/{entity_id}/pubsub/{subject}/{source_id}` for pub/sub,
 //! with `source_id` = `{producer}/.../{identity}` (§2.1.1), and liveliness
 //! tokens per producer and per subject (§5).
 //!
-//! RPC keys are `{base_path}/@v0/{entity_id}/@rpc/{procedure}/{responder_id}`.
-//! That predates 0.6's `@rpc/{interface}/{version}/...` shape and stays until
-//! Keelson standardizes a conn interface (D-035); for the same reason no RPC
-//! interface liveliness token is declared, since its key is defined by
-//! interface and version.
+//! Keelson's interfaces use [`interface_rpc_key`], with a liveliness token per
+//! interface (§3.5). Coxswain's own conn RPCs use [`rpc_key`], which predates
+//! that shape and has no token; they go when control ownership replaces them
+//! (D-041).
 
 use coxswain_contract::ClaimantId;
 
@@ -55,7 +54,7 @@ pub mod subject {
     /// keelson.TimestampedFloat, volts.
     pub const BATTERY_VOLTAGE_V: &str = "battery_voltage_v";
     /// keelson.TimestampedFloat, degrees per second, 1-sigma.
-    /// Coxswain-specific (D-034): Keelson 0.6.0-pre.19 has accuracy subjects
+    /// Coxswain-specific (D-034): Keelson has accuracy subjects
     /// for heading, roll, and pitch only. Retire once upstream has one.
     pub const YAW_RATE_ACCURACY_DEGPS: &str = "yaw_rate_accuracy_degps";
     /// keelson.TimestampedFloat, knots, 1-sigma. Coxswain-specific (D-034).
@@ -64,24 +63,20 @@ pub mod subject {
     pub const COURSE_OVER_GROUND_ACCURACY_DEG: &str = "course_over_ground_accuracy_deg";
     /// keelson.TimestampedFloat, degrees, the rudder angle in force as the
     /// rudder's reference. Named by Keelson's `<measurement>_setpoint` rule
-    /// (dev, after 0.6.0-pre.19, §2.2) but not yet registered there, so
+    /// (§2.2) but not yet registered there, so
     /// coxswain-specific until it is (D-034).
     pub const RUDDER_ANGLE_DEG_SETPOINT: &str = "rudder_angle_deg_setpoint";
     /// keelson.TimestampedFloat, newtons, the thrust in force as the device's
-    /// reference, signed along the device's own positive axis. Registered on
-    /// Keelson dev after 0.6.0-pre.19; well-known once the pin moves.
+    /// reference, signed along the device's own positive axis.
     pub const THRUST_NEWTON_SETPOINT: &str = "thrust_newton_setpoint";
     /// keelson.TimestampedFloat, degrees [0, 360), the true heading the yaw
-    /// loop closes on (D-036). Registered on Keelson dev after 0.6.0-pre.19.
+    /// loop closes on (D-036).
     pub const HEADING_TRUE_NORTH_DEG_SETPOINT: &str = "heading_true_north_deg_setpoint";
     /// keelson.TimestampedFloat, knots, the surge reference the speed loop
-    /// closes on, which equals SOG only with no sway (D-036). Registered on
-    /// Keelson dev after 0.6.0-pre.19.
+    /// closes on, which equals SOG only with no sway (D-036).
     pub const SPEED_OVER_GROUND_KNOTS_SETPOINT: &str = "speed_over_ground_knots_setpoint";
     /// keelson.TimestampedFloat, degrees per second, the rate of turn a turn
-    /// order advances the heading reference at (D-039). Named by Keelson's
-    /// `<measurement>_setpoint` rule but not registered, so coxswain-specific
-    /// until it is.
+    /// order advances the heading reference at (D-039).
     pub const YAW_RATE_DEGPS_SETPOINT: &str = "yaw_rate_degps_setpoint";
     /// keelson.EntityHealth.
     pub const ENTITY_HEALTH: &str = "entity_health";
@@ -103,6 +98,29 @@ pub fn pubsub_key(base_path: &str, entity_id: &str, subject: &str, source_id: &s
 
 pub fn rpc_key(base_path: &str, entity_id: &str, procedure: &str, responder_id: &str) -> String {
     format!("{base_path}/@v0/{entity_id}/@rpc/{procedure}/{responder_id}")
+}
+
+/// Key of one procedure of a Keelson interface (§3.1). `interface` carries its
+/// version, as `interfaces.yaml` names it: `emergency_stop/v1`.
+pub fn interface_rpc_key(
+    base_path: &str,
+    entity_id: &str,
+    interface: &str,
+    procedure: &str,
+    responder_id: &str,
+) -> String {
+    format!("{base_path}/@v0/{entity_id}/@rpc/{interface}/{procedure}/{responder_id}")
+}
+
+/// Liveliness token of one served interface (§3.5). The `*` is literal: any
+/// procedure.
+pub fn interface_token_key(
+    base_path: &str,
+    entity_id: &str,
+    interface: &str,
+    responder_id: &str,
+) -> String {
+    interface_rpc_key(base_path, entity_id, interface, "*", responder_id)
 }
 
 /// Source id for something Coxswain publishes about one device: a sensor's
@@ -157,6 +175,18 @@ mod tests {
     }
 
     #[test]
+    fn interface_keys_exact() {
+        assert_eq!(
+            interface_rpc_key("example", "vessel", "emergency_stop/v1", "stop", COXSWAIN),
+            "example/@v0/vessel/@rpc/emergency_stop/v1/stop/coxswain"
+        );
+        assert_eq!(
+            interface_token_key("example", "vessel", "emergency_stop/v1", COXSWAIN),
+            "example/@v0/vessel/@rpc/emergency_stop/v1/*/coxswain"
+        );
+    }
+
+    #[test]
     fn device_source_id_is_producer_then_device() {
         assert_eq!(device_source_id("gnss_main"), "coxswain/gnss_main");
         assert_eq!(
@@ -178,7 +208,7 @@ mod tests {
         );
     }
 
-    /// Keelson's subject registry at the pinned release, vendored unmodified.
+    /// Keelson's subject registry at the pin, vendored unmodified.
     const REGISTRY: &str = include_str!("../protos/subjects.yaml");
 
     const FLOAT: &str = "keelson.TimestampedFloat";
@@ -209,10 +239,10 @@ mod tests {
         (subject::SPEED_OVER_GROUND_ACCURACY_KNOTS, None),
         (subject::COURSE_OVER_GROUND_ACCURACY_DEG, None),
         (subject::RUDDER_ANGLE_DEG_SETPOINT, None),
-        (subject::THRUST_NEWTON_SETPOINT, None),
-        (subject::HEADING_TRUE_NORTH_DEG_SETPOINT, None),
-        (subject::SPEED_OVER_GROUND_KNOTS_SETPOINT, None),
-        (subject::YAW_RATE_DEGPS_SETPOINT, None),
+        (subject::THRUST_NEWTON_SETPOINT, Some(FLOAT)),
+        (subject::HEADING_TRUE_NORTH_DEG_SETPOINT, Some(FLOAT)),
+        (subject::SPEED_OVER_GROUND_KNOTS_SETPOINT, Some(FLOAT)),
+        (subject::YAW_RATE_DEGPS_SETPOINT, Some(FLOAT)),
         (subject::SETPOINT, None),
         (subject::CONN_STATE, None),
         (subject::MANIFEST, None),

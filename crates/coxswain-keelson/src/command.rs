@@ -19,7 +19,7 @@ use zenoh::query::{Query, Queryable};
 
 use crate::ConnReplyResult;
 use crate::convert::{open, seal, setpoint_from_proto};
-use crate::error::Error;
+use crate::error::{Error, or_abort};
 use crate::keys::{self, COXSWAIN, subject};
 use crate::proto::coxswain as pb;
 
@@ -93,7 +93,7 @@ impl CommandServer {
             let reserved = reserved.to_vec();
             let queryable = session
                 .declare_queryable(key)
-                .callback(move |query| match decode_conn_request(&query) {
+                .callback(or_abort(move |query| match decode_conn_request(&query) {
                     Ok(id) if reserved.contains(&id) => {
                         send_reply(&query, ConnReplyResult::Reserved);
                     }
@@ -104,7 +104,7 @@ impl CommandServer {
                     }
                     // A malformed request never reaches the supervisor.
                     Err(_) => send_reply(&query, ConnReplyResult::Error),
-                })
+                }))
                 .wait()?;
             queryables.push(queryable);
         }
@@ -113,7 +113,7 @@ impl CommandServer {
         let reserved = reserved.to_vec();
         let setpoint_sub = session
             .declare_subscriber(setpoint_key)
-            .callback(move |sample| {
+            .callback(or_abort(move |sample: zenoh::sample::Sample| {
                 // Malformed setpoints are dropped: they carry no authority
                 // and a heartbeat only counts when it parses.
                 if let Ok((id, sp)) =
@@ -122,7 +122,7 @@ impl CommandServer {
                 {
                     let _ = tx.send((ConnEvent::Setpoint(id, sp), None));
                 }
-            })
+            }))
             .wait()?;
 
         let source_token = session

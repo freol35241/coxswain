@@ -1,8 +1,11 @@
 # Vendored protos
 
-Envelope.proto, payloads/ and subjects.yaml (the subject registry, read by
-the conformance test in src/keys.rs) are vendored unmodified from
-https://github.com/RISE-Maritime/keelson at tag 0.6.0-pre.19. That is a
-pre-release: Coxswain targets the latest Keelson dev release, pinned exactly.
-coxswain_conn.proto is coxswain-specific (the conn claim/grant protocol;
-candidate to propose upstream).
+Everything here but coxswain_conn.proto is vendored unmodified from
+https://github.com/RISE-Maritime/keelson at commit
+e285d1ef081a6039a43ea841ad768b51bfc97f4e, the head of keelson #489: dev after
+0.6.0-pre.19, plus emergency stop and control ownership (D-041). The pin goes
+back to a release once one has them. subjects.yaml is Keelson's subject
+registry, read by the conformance test in src/keys.rs.
+
+coxswain_conn.proto is coxswain-specific: the conn claim and grant protocol,
+replaced by Keelson's control ownership (D-041).

@@ -1018,6 +1018,147 @@ setpoint an armed vessel gets `Idle`, one stream period for a claimant already
 streaming. Keelson's rule 8 (a displaced order never resumes by itself) asks
 the same.
 
+## D-041: Keelson's emergency stop and control ownership are the bus's only way to command
+
+Status: accepted. Implements keelson #487 (`emergency_stop/v1`), #488 (the
+`caller` attachment) and #489 (`control_ownership/v1`). Amends D-035,
+D-037, D-038 and D-040 where said below.
+
+**Pin.** D-035 waits for Keelson to merge a conn interface. This one is built
+before that, against #489 at `e285d1e`, on the branch `keelson-control`. The
+branch merges to `main` once a Keelson pre-release has the interfaces.
+
+**One way in.** Coxswain is the executor `coxswain`, with one control group,
+`motion`. Owning `motion` is holding the conn, and the supervisor decides who
+does. Coxswain's own `conn_*`, `vehicle_arm` and `vehicle_disarm` RPCs and
+`pubsub/setpoint/*` are removed in the same change that serves ownership:
+two protocols at once are two doors to one conn.
+
+**Who may call.** A station is the `caller` it claims (#383 will authenticate
+it; until then the network is trusted, D-034). The manifest declares each one:
+
+- `[[claimant]] caller`, the exact `{entity_id}/{source_id}`. Keelson also
+  ranks whole entities; Coxswain does not, because a `ClaimantId` is one
+  station. An undeclared caller is refused, where today an unlisted claimant
+  gets priority 0.
+- `[[claimant]] may_reset`, who may clear a stop. A manifest that declares a
+  caller must give it to at least one. With no caller declared anyone may
+  reset, which is Keelson's rule.
+- `[failsafe] stream_stale_ms`, when a connected stream counts as stale. At
+  most `claimant_heartbeat_ms`, or the owner would be lost first.
+
+Declared callers are registered at boot and stay registered, so D-038's
+inferred unregister is not needed. The RC claimant cannot have a `caller`,
+which replaces D-040's reserved list. `AUTONOMY` can, which closes driving as
+the boot holder without being declared. Schema 11.
+
+A boot grant (`conn_grant_default = "autonomy"`) must prove itself like any
+other: an `AUTONOMY` with a `caller` keeps the conn only while alive as below,
+from `claimant_heartbeat` after boot. Otherwise a station would wait on the
+consent of an owner that is not there. Keelson starts with nobody in control;
+starting with autonomy is the manifest's declared exception.
+
+**Ownership.**
+
+| Keelson | Coxswain |
+|---|---|
+| rank | claimant priority (D-025) |
+| `request`, no owner | `request_conn` |
+| `request`, owned | pending. Never preempts, whatever the rank |
+| `release` with `to` | a new supervisor operation, `hand_over` |
+| `release` | `release_conn` |
+| `take` | `request_conn`, which preempts on higher priority |
+| `allow_takeover`, `take` for another caller | refused, `UNSUPPORTED` |
+| reflex | `ClaimantLost`, to nobody. Fallback owner `none` |
+
+`hand_over` is one operation so that a failed grant cannot cost the owner the
+conn, and it counts as a heartbeat of the new owner, whose last one may be as
+old as its request. The adapter keeps the pending request and its timeout; that is
+bookkeeping, the owner's consent and the supervisor move the conn. RC is
+published as the owner `{vessel_id}/coxswain/rc`.
+
+**Staying alive.** An owner that has connected streams is lost when one is
+silent for `claimant_heartbeat`. An owner that only gives orders is lost when
+its source-level liveliness token goes, and is refused the conn if the token
+is not there when it asks. This amends D-035's rule that the adapter keeps
+nothing alive for a station: the token is the station's own presence, and it
+vanishes if the vessel's own link drops too. Two costs, accepted: a hung
+process whose session lives keeps the conn, and after a dropped link the
+token can take zenoh's lease to go (10 s by default), during which the last
+order stands.
+
+A token names its producer, which may be shorter than the caller's
+`source_id`: `roc-gbg/console` covers `roc-gbg/console/2`. Any prefix of the
+`source_id` counts.
+
+Coxswain must not itself go deaf. Zenoh runs callbacks on the thread that
+receives everything on a link, so a panic in one ends reception while the
+vessel drives on. An RPC handler that panics is caught and answered
+`INTERNAL`; any other bus callback that panics aborts the process, and the
+effectors' failsafes and systemd take over (D-027).
+
+Known risk: zenoh-ext 1.10 allocates whatever length a `caller` attachment
+claims, so a malformed one from any bus client can exhaust memory and kill
+the process. It comes back disarmed, and no longer stopped. Accepted on a
+trusted network (D-034) until zenoh fixes it.
+
+Keelson's section 5 forbids a token to a client that only calls RPCs, so a
+station that publishes nothing cannot own `motion` here. Asked for upstream:
+let a client that may own a control group declare one.
+
+**Orders and streams.** A setpoint is now one of two things:
+
+- An order (`vehicle_navigation/v1`) stands until replaced. It survives a
+  handover and a take between stations. A stop, a connected stream, RC taking
+  the conn, a release to nobody, or losing the holder ends it, and it never
+  resumes by itself.
+- A stream (`vehicle_control/v1` axes, RC sticks) belongs to the holder that
+  connected it. A grant with a mapping keeps the previous output until the
+  new stream's first sample, for at most `stream_stale_ms`. A stale stream is
+  neutral.
+
+This replaces D-040's rule that every grant starts without a setpoint. Its
+purpose stands: nothing a station sent before losing the conn comes back.
+
+**Emergency stop.** A second `StopSource` (D-037), replacing the planned
+`safety_state` source. Anyone may stop; only a caller with `may_reset` may
+reset, naming the latched `request_id`. The adapter holds the `request_id`;
+the supervisor sees engaged or not. The reply goes out after the tick that
+wrote the cut outputs. The source speaks when there is something to say, so
+it has no silence to judge and `stop_on_silence` does not apply.
+
+While latched, every act from the bus is refused. The owner stays the owner:
+its disconnected streams still count as its heartbeat. RC can still take the
+conn, as it does not arrive over the bus, but cannot arm.
+
+An RC kill is not reported as a Keelson stop, since the bus could not reset
+it. It stays in health as `Stop`.
+
+Cost: if the bus dies while latched, nothing clears the stop but a restart,
+RC included. Accepted: a stop nobody can lift fails safe. A reset gesture for
+RC belongs with RC arming (TASKS).
+
+**Interfaces served**, each whole:
+
+- `emergency_stop/v1`, `control_ownership/v1`.
+- `vehicle_lifecycle/v1`: `arm`; `emergency_stop` into the same latch, under a
+  `request_id` Coxswain makes up, since the call has none; `set_mode` is `UNSUPPORTED`.
+- `vehicle_control/v1`: axes `steering` and `throttle`, as `DirectEffort`.
+- `vehicle_navigation/v1`: position target, cruise speed over ground, heading
+  order. A course over ground, a speed through water, a turn rate or radius
+  and a forced turn direction are `UNSUPPORTED`.
+- `vehicle_mission/v1`, as `FollowPath`. What starts an uploaded mission is
+  decided with that change.
+
+`TurnRateSpeed` (D-039) loses its way in from the bus: Keelson's turn rate is
+a way onto a heading, not an open-ended turn. Serving it needs guidance to
+stop the turn at the heading, which is separate work.
+
+**Order of work**, each a PR into `keelson-control`: protos, RPC keys, errors
+and attachment (`zenoh-ext`, for the attachment's wire format); emergency
+stop; orders and streams in the core; ownership, with the old protocol
+removed; missions.
+
 ## Open questions (not yet decided)
 
 - Fusion priority list vs explicit per-sensor noise parameters in the manifest

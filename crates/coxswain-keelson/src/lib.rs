@@ -17,6 +17,7 @@ mod error;
 pub mod keys;
 mod observer;
 pub mod proto;
+pub mod rpc;
 mod telemetry;
 
 pub use bus::{
