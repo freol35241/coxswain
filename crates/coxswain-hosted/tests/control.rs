@@ -4,8 +4,12 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use coxswain_contract::{AUTONOMY, ClaimantId, ConnState, Setpoint, StopSource, Timestamp};
+use coxswain_contract::{
+    AUTONOMY, ClaimantId, ConnState, GeoPoint, Measurement, MeasurementKind, ModelParams, SensorId,
+    Setpoint, StopSource, Timestamp, VesselState,
+};
 use coxswain_hosted::control::{Control, FullHelm, Setup, Station};
+use coxswain_hosted::mission::waypoint;
 use coxswain_hosted::{Axes, Core, TickOutput, Trigger};
 use coxswain_keelson::proto::keelson::control_ownership_event::Kind;
 use coxswain_keelson::proto::keelson::control_ownership_state::axis::Input;
@@ -17,12 +21,20 @@ use coxswain_keelson::proto::keelson::interfaces::vehicle_control::{
 use coxswain_keelson::proto::keelson::interfaces::vehicle_lifecycle::{
     EmergencyStopRequest, EmergencyStopResponse, SetModeRequest, SetModeResponse,
 };
+use coxswain_keelson::proto::keelson::interfaces::vehicle_mission::{
+    ClearMissionRequest, ClearMissionResponse,
+};
 use coxswain_keelson::proto::keelson::interfaces::vehicle_navigation as nav;
-use coxswain_keelson::proto::keelson::{ControlOwnershipEvent, ControlOwnershipState};
+use coxswain_keelson::proto::keelson::mission_item::Step;
+use coxswain_keelson::proto::keelson::{
+    ChangeSpeed, ControlOwnershipEvent, ControlOwnershipState, Mission, MissionItem,
+};
 use coxswain_keelson::rpc::{Caller, Code, caller_attachment};
 use coxswain_keelson::{
     CommandServer, ControlAxisName, EmergencyLatch, Error, Event, Presence, StationClient, mapping,
 };
+use coxswain_model::LocalFrame;
+use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 use prost::Message;
 use zenoh::Wait;
 
@@ -147,7 +159,7 @@ impl Rig {
         self.poll();
         let out = self.core.tick(ts(ms));
         self.control
-            .after_tick(&out.directive, &self.core, ts(ms), SystemTime::now());
+            .after_tick(&out, &self.core, ts(ms), SystemTime::now());
         self.latch.answer_stops();
         out
     }
@@ -197,6 +209,26 @@ impl Rig {
         panic!("token never seen");
     }
 
+    /// Gives the vessel a position and a heading.
+    fn locate(&mut self) {
+        let measure = |sensor, kind| Measurement {
+            sensor: SensorId(sensor),
+            t: ts(0),
+            kind,
+        };
+        let position = MeasurementKind::GnssPosition {
+            position: home(),
+            std_m: 1.0,
+        };
+        self.core.ingest(&measure(0, position)).unwrap();
+        let heading = MeasurementKind::Heading {
+            heading_rad: 0.0,
+            std_rad: 0.01,
+        };
+        self.core.ingest(&measure(3, heading)).unwrap();
+        self.tick(0);
+    }
+
     fn state(&self) -> ControlOwnershipState {
         self.control.state(&self.core, ts(self.now_ms))
     }
@@ -211,6 +243,14 @@ impl Rig {
 
     fn kinds(&mut self) -> Vec<Kind> {
         self.events().iter().map(|e| e.kind()).collect()
+    }
+}
+
+/// Inside the example manifest's geofence.
+fn home() -> GeoPoint {
+    GeoPoint {
+        lat_rad: 57.6747_f64.to_radians(),
+        lon_rad: 11.9058_f64.to_radians(),
     }
 }
 
@@ -719,6 +759,22 @@ fn headings_and_speeds_make_an_order() {
     let mut rig = Rig::new();
     let a = rig.client("roc/a");
     rig.give(&a);
+    // At a speed she has to know where from.
+    let target = nav::NavigationTarget {
+        latitude: 57.0,
+        longitude: 11.0,
+        ground_speed_mps: Some(2.0),
+        ..Default::default()
+    };
+    let go = || {
+        a.call::<nav::NavigationTargetResponse>(
+            "vehicle_navigation/v1",
+            "set_navigation_target",
+            &target,
+        )
+    };
+    assert_eq!(code(rig.call(go)), Code::InvalidState);
+    rig.locate();
     let heading = |deg: f64, speed_mps| {
         Some(Setpoint::HeadingSpeed {
             heading_rad: deg.to_radians(),
@@ -737,8 +793,8 @@ fn headings_and_speeds_make_an_order() {
     let Some(Setpoint::FollowPath { path, speed_mps }) = rig.core.standing_order() else {
         panic!("{:?}", rig.core.standing_order());
     };
-    assert_eq!((path.len(), speed_mps), (1, 2.0));
-    assert!((path.as_slice()[0].lat_rad - 57.0_f64.to_radians()).abs() < 1e-12);
+    assert_eq!((path.len(), speed_mps), (2, 2.0));
+    assert!((path.as_slice()[1].lat_rad - 57.0_f64.to_radians()).abs() < 1e-12);
 
     // Refused or unsupported, the order in force stays.
     let order = rig.core.standing_order();
@@ -1010,35 +1066,8 @@ fn keelson_sample(percent: f32) -> Vec<u8> {
 /// throttle as surge and the steering as yaw.
 #[test]
 fn deflections_demand_their_share_of_full_helm() {
-    use coxswain_contract::{GeoPoint, Measurement, MeasurementKind, SensorId};
     let mut rig = Rig::new();
-    let measure = |sensor, kind| Measurement {
-        sensor: SensorId(sensor),
-        t: ts(0),
-        kind,
-    };
-    rig.core
-        .ingest(&measure(
-            0,
-            MeasurementKind::GnssPosition {
-                position: GeoPoint {
-                    lat_rad: 57.6747_f64.to_radians(),
-                    lon_rad: 11.9058_f64.to_radians(),
-                },
-                std_m: 1.0,
-            },
-        ))
-        .unwrap();
-    rig.core
-        .ingest(&measure(
-            3,
-            MeasurementKind::Heading {
-                heading_rad: 0.0,
-                std_rad: 0.01,
-            },
-        ))
-        .unwrap();
-    rig.tick(0);
+    rig.locate();
     let a = rig.client("roc/a");
     let mut both = throttle();
     both.axes.insert(
@@ -1068,4 +1097,286 @@ fn deflections_demand_their_share_of_full_helm() {
         }
         assert!(Instant::now() < deadline, "{d:?}");
     }
+}
+
+// ----------------------------------------------------------------- routes
+
+/// `north_m`, `east_m` of home.
+fn at(north_m: f64, east_m: f64) -> MissionItem {
+    let p = LocalFrame::new(home()).to_geo(north_m, east_m);
+    waypoint(p.lat_rad.to_degrees(), p.lon_rad.to_degrees())
+}
+
+fn speed(speed_mps: f64) -> MissionItem {
+    MissionItem {
+        autocontinue: true,
+        step: Some(Step::ChangeSpeed(ChangeSpeed { speed_mps })),
+    }
+}
+
+fn mission(items: &[MissionItem]) -> Mission {
+    Mission {
+        items: items.to_vec(),
+    }
+}
+
+fn path_of(rig: &Rig) -> Option<(usize, f64)> {
+    match rig.core.standing_order() {
+        Some(Setpoint::FollowPath { path, speed_mps }) => Some((path.len(), speed_mps)),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_route_starts_only_when_told() {
+    let mut rig = Rig::new();
+    let (a, b) = (rig.client("roc/a"), rig.client("roc/b"));
+    rig.give(&a);
+    rig.seen(&b);
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    let first = mission(&[speed(1.0), at(50.0, 0.0), at(50.0, 50.0)]);
+    let m = &first;
+    assert_eq!(
+        code(rig.call(|| b.upload_mission(m))),
+        Code::PermissionDenied
+    );
+    let up = rig.call(|| a.upload_mission(m)).unwrap();
+    assert_eq!(up.result(), CommandResult::Accepted);
+    assert_eq!(rig.core.standing_order(), None);
+    let got: Mission = rig
+        .call(|| b.call("vehicle_mission/v1", "download_mission", &()))
+        .unwrap();
+    assert_eq!(got, first);
+    // Where from?
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.locate();
+    let started = rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(started.seq_actual, 1);
+    assert_eq!(path_of(&rig), Some((3, 1.0)));
+    assert_eq!(code(rig.call(|| a.start_mission(3))), Code::InvalidArgument);
+    assert_eq!(
+        code(rig.call(|| b.start_mission(0))),
+        Code::PermissionDenied
+    );
+
+    // A new one is stored, and a bad one is not.
+    let second = mission(&[speed(2.0), at(10.0, 0.0)]);
+    let m = &second;
+    rig.call(|| a.upload_mission(m)).unwrap();
+    let bad = mission(&[at(10.0, 0.0), speed(1.0)]);
+    let m = &bad;
+    let up = rig.call(|| a.upload_mission(m)).unwrap();
+    assert_eq!(up.result(), CommandResult::Unsupported);
+    assert!(up.detail.starts_with("item 1"), "{}", up.detail);
+    let empty = Mission::default();
+    let m = &empty;
+    assert_eq!(
+        code(rig.call(|| a.upload_mission(m))),
+        Code::InvalidArgument
+    );
+    let long = mission(&vec![at(10.0, 0.0); 16]);
+    let m = &long;
+    let up = rig.call(|| a.upload_mission(m)).unwrap();
+    assert_eq!(up.result(), CommandResult::Failed);
+    assert_eq!(path_of(&rig), Some((3, 1.0)), "the old one is still run");
+    rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(path_of(&rig), Some((2, 2.0)));
+
+    let clear = || {
+        a.call::<ClearMissionResponse>(
+            "vehicle_mission/v1",
+            "clear_mission",
+            &ClearMissionRequest::default(),
+        )
+    };
+    // A target is a path too, and not the route.
+    rig.call(|| a.set_target(57.7, 11.9)).unwrap();
+    rig.call(|| a.set_cruise_speed(1.0)).unwrap();
+    let order = rig.core.standing_order();
+    assert!(path_of(&rig).is_some());
+    rig.call(clear).unwrap();
+    assert_eq!(rig.core.standing_order(), order);
+
+    // Clearing ends the route.
+    rig.call(|| a.upload_mission(&second)).unwrap();
+    rig.call(|| a.start_mission(0)).unwrap();
+    rig.call(clear).unwrap();
+    assert_eq!(rig.core.standing_order(), Some(Setpoint::Idle));
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.call(|| a.set_heading(10.0)).unwrap();
+    let order = rig.core.standing_order();
+    rig.call(clear).unwrap();
+    assert_eq!(rig.core.standing_order(), order);
+}
+
+/// Without a speed of its own a route takes the cruise speed, and it needs
+/// one.
+#[test]
+fn a_route_needs_a_speed() {
+    let mut rig = Rig::new();
+    let a = rig.client("roc/a");
+    rig.give(&a);
+    rig.locate();
+    let m = &mission(&[at(50.0, 0.0)]);
+    rig.call(|| a.upload_mission(m)).unwrap();
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.call(|| a.set_cruise_speed(1.5)).unwrap();
+    rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(path_of(&rig), Some((2, 1.5)));
+}
+
+#[test]
+fn a_stopped_route_stays_stopped_and_stored() {
+    let mut rig = Rig::new();
+    let a = rig.client("roc/a");
+    rig.give(&a);
+    rig.locate();
+    let m = &mission(&[speed(1.0), at(50.0, 0.0)]);
+    rig.call(|| a.upload_mission(m)).unwrap();
+    rig.call(|| a.start_mission(0)).unwrap();
+    rig.core.stop_report(StopSource::Rc, true, ts(0));
+    rig.core.stop_report(StopSource::Rc, false, ts(0));
+    assert_eq!(rig.core.standing_order(), None);
+    rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(path_of(&rig), Some((2, 1.0)));
+}
+
+/// The plant, driven by what the core commands.
+struct Sea {
+    sim: Simulator,
+    track: Vec<VesselState>,
+    /// The step of the route at each change.
+    items: Vec<Option<u32>>,
+}
+
+impl Sea {
+    fn new() -> Self {
+        let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
+        let ModelParams::Fossen3Dof(params) = manifest.config.estimator.model else {
+            panic!("the example has a model");
+        };
+        let mut sim = Simulator::new(&params, home(), ts(0), 1).unwrap();
+        sim.add_gnss(SensorId(0), GnssModel::new(5.0, 0.2));
+        sim.add_heading(SensorId(3), HeadingModel::new(10.0, 0.005));
+        sim.add_yaw_rate(SensorId(1), YawRateModel::new(20.0, 0.005));
+        Self {
+            sim,
+            track: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+
+    fn sail(&mut self, rig: &mut Rig, seconds: f64, mut done: impl FnMut(&Self) -> bool) {
+        for _ in 0..(seconds * 10.0) as usize {
+            for m in self.sim.step(Duration::from_millis(100)) {
+                rig.core.ingest(&m).unwrap();
+            }
+            let out = rig.tick(self.sim.now().as_nanos() / 1_000_000);
+            self.sim.apply_command(&out.command);
+            self.track.push(self.sim.truth());
+            let item = rig.control.current_mission_item().map(|i| i.seq);
+            if self.items.last() != Some(&item) {
+                self.items.push(item);
+            }
+            if done(self) {
+                return;
+            }
+        }
+    }
+
+    /// Closest she came to a point, metres.
+    fn closest(&self, north_m: f64, east_m: f64) -> f64 {
+        let frame = LocalFrame::new(home());
+        self.track
+            .iter()
+            .map(|s| {
+                let (n, e) = frame.to_local(s.pose.position);
+                (n - north_m).hypot(e - east_m)
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn surge(&self) -> f64 {
+        self.sim.truth().velocity.surge_mps
+    }
+
+    /// `a` owns an armed vessel.
+    fn depart(&mut self, rig: &mut Rig, a: &StationClient) {
+        self.sail(rig, 1.0, |_| false);
+        rig.give(a);
+        let armed = rig.call(|| a.arm(true)).unwrap();
+        assert_eq!(armed.result(), CommandResult::Accepted, "{}", armed.detail);
+    }
+}
+
+/// She goes to every waypoint, the first included, and holds at the last.
+/// Neither another speed nor a failsafe on the way makes her start over.
+#[test]
+fn a_route_is_sailed_to_the_end() {
+    let mut rig = Rig::new();
+    let mut sea = Sea::new();
+    let a = rig.client("roc/a");
+    sea.depart(&mut rig, &a);
+    // Round a square and back past where she began, so that starting over
+    // would show. The first waypoint is off the line to the second.
+    let points = [
+        (0.0, 40.0),
+        (40.0, 40.0),
+        (40.0, 0.0),
+        (0.0, 0.0),
+        (-40.0, 0.0),
+    ];
+    let mut items = vec![speed(1.5)];
+    items.extend(points.map(|(n, e)| at(n, e)));
+    let m = &mission(&items);
+    rig.call(|| a.upload_mission(m)).unwrap();
+    rig.call(|| a.start_mission(0)).unwrap();
+
+    sea.sail(&mut rig, 200.0, |s| s.items.last() == Some(&Some(3)));
+    sea.sail(&mut rig, 10.0, |_| false);
+    assert!((1.2..1.8).contains(&sea.surge()), "{:.2} m/s", sea.surge());
+    rig.call(|| a.set_cruise_speed(1.0)).unwrap();
+    sea.sail(&mut rig, 5.0, |_| false);
+    assert!((0.7..1.3).contains(&sea.surge()), "{:.2} m/s", sea.surge());
+
+    // No position for a while.
+    sea.sim.set_dropout(SensorId(0), true);
+    sea.sail(&mut rig, 10.0, |s| s.items.last() == Some(&None));
+    assert_eq!(sea.items.last(), Some(&None));
+    sea.sim.set_dropout(SensorId(0), false);
+
+    sea.sail(&mut rig, 400.0, |_| false);
+    for (n, e) in points {
+        let d = sea.closest(n, e);
+        assert!(d < 7.0, "({n}, {e}) passed at {d:.1} m");
+    }
+    let seqs: Vec<u32> = sea.items.iter().flatten().copied().collect();
+    assert_eq!(seqs, [1, 2, 3, 3, 4, 5]);
+    let (n, e) = LocalFrame::new(home()).to_local(sea.sim.truth().pose.position);
+    assert!((n + 40.0).hypot(e) < 7.0, "holding at ({n:.1}, {e:.1})");
+}
+
+#[test]
+fn a_target_is_reached_at_the_speed_asked_for() {
+    let mut rig = Rig::new();
+    let mut sea = Sea::new();
+    let a = rig.client("roc/a");
+    sea.depart(&mut rig, &a);
+    // Slower than guidance's own approach to a point.
+    let p = LocalFrame::new(home()).to_geo(40.0, 0.0);
+    let target = &nav::NavigationTarget {
+        latitude: p.lat_rad.to_degrees(),
+        longitude: p.lon_rad.to_degrees(),
+        ground_speed_mps: Some(1.0),
+        ..Default::default()
+    };
+    let response: nav::NavigationTargetResponse = rig
+        .call(|| a.call("vehicle_navigation/v1", "set_navigation_target", target))
+        .unwrap();
+    assert_eq!(response.result(), CommandResult::Accepted);
+    sea.sail(&mut rig, 20.0, |_| false);
+    assert!((0.7..1.3).contains(&sea.surge()), "{:.2} m/s", sea.surge());
+    sea.sail(&mut rig, 60.0, |_| false);
+    let (n, e) = LocalFrame::new(home()).to_local(sea.sim.truth().pose.position);
+    assert!((n - 40.0).hypot(e) < 7.0, "holding at ({n:.1}, {e:.1})");
 }

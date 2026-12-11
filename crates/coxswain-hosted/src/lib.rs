@@ -20,6 +20,7 @@ use coxswain_supervisor::Supervisor;
 
 mod conn_watch;
 pub mod control;
+pub mod mission;
 
 pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use coxswain_estimator::Rejection;
@@ -41,6 +42,8 @@ pub struct TickOutput {
     /// The references guidance closed on (D-036); empty when guidance did
     /// not run (disarmed, or no state estimate).
     pub reference: GuidanceReference,
+    /// The leg of the path guidance followed; `None` if it followed none.
+    pub leg: Option<usize>,
 }
 
 /// The composed core: one estimator, one guidance, one supervisor, driven by
@@ -206,10 +209,11 @@ impl Core {
         let directive = self
             .supervisor
             .tick(now, &health, state.as_ref(), &self.power);
-        let (demand, reference) = match (directive.arming, &state) {
+        let (demand, reference, leg) = match (directive.arming, &state) {
             (ArmingState::Armed, Some(s)) => (
                 self.guidance.tick(&directive.setpoint, s),
                 self.guidance.reference(),
+                self.guidance.leg(),
             ),
             _ => (
                 ForceDemand {
@@ -218,6 +222,7 @@ impl Core {
                     yaw_nm: 0.0,
                 },
                 GuidanceReference::default(),
+                None,
             ),
         };
         // Allocation (D-026): the effector table cannot always deliver the
@@ -256,6 +261,7 @@ impl Core {
             directive,
             outputs,
             reference,
+            leg,
         }
     }
 }

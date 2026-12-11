@@ -1166,8 +1166,16 @@ RC belongs with RC arming (TASKS).
   order. The speed is part of an order and ends when one would; a heading
   without one is held at rest. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
-- `vehicle_mission/v1`, as `FollowPath`. What starts an uploaded mission is
-  decided with that change.
+- `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
+  `set_current_waypoint` starts it, or resumes it, at that item. It never
+  starts by itself. Up to 15 waypoints, after at most one speed: the first leg
+  starts where the vessel is. Any other step, hold time, radius or altitude is
+  refused by name. A stored route survives a change of owner, not a restart,
+  and uploading leaves a running one alone. `current_mission_item` is
+  published while one runs.
+
+  Rejected: starting on `set_mode("AUTO")`, as ArduPilot does, since Coxswain
+  has no modes; and on upload, since an armed vessel would drive off.
 
 `TurnRateSpeed` (D-039) loses its way in from the bus: Keelson's turn rate is
 a way onto a heading, not an open-ended turn. Serving it needs guidance to

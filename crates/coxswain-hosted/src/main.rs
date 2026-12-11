@@ -1493,6 +1493,7 @@ fn run() -> Result<(), String> {
     let mut emergency = EmergencyLatch::new();
     let mut emergency_published = None;
     let mut control_published = None;
+    let mut mission_item_published = None;
 
     let mut tick: u64 = 0;
     let mut prev_tick_start: Option<Instant> = None;
@@ -1760,7 +1761,7 @@ fn run() -> Result<(), String> {
         }
 
         let out = core.tick(now);
-        control.after_tick(&out.directive, &core, now, wall);
+        control.after_tick(&out, &core, now, wall);
         for c in control.take_changes() {
             publish(
                 telemetry.publish_conn_event(
@@ -1780,6 +1781,16 @@ fn run() -> Result<(), String> {
                 &mut publish_error_logged,
             );
         }
+        let mission_item = control.current_mission_item().cloned();
+        if let Some(item) = &mission_item
+            && mission_item != mission_item_published
+        {
+            publish(
+                telemetry.publish_current_mission_item(wall, item),
+                &mut publish_error_logged,
+            );
+        }
+        mission_item_published = mission_item;
         let control_state = control.state(&core, now);
         if control_published.as_ref() != Some(&control_state) {
             publish(
@@ -1905,6 +1916,12 @@ fn run() -> Result<(), String> {
                 telemetry.publish_emergency_stop(wall, &emergency.state()),
                 &mut publish_error_logged,
             );
+            if let Some(item) = &mission_item_published {
+                publish(
+                    telemetry.publish_current_mission_item(wall, item),
+                    &mut publish_error_logged,
+                );
+            }
             publish(
                 telemetry.publish_control_ownership(wall, &control.state(&core, now)),
                 &mut publish_error_logged,

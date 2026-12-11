@@ -242,9 +242,12 @@ this before freezing far-end firmware.
       - [x] `control_ownership/v1`, `vehicle_lifecycle/v1`,
             `vehicle_control/v1`, `vehicle_navigation/v1`; schema 11; the old
             conn RPCs and `pubsub/setpoint/*` removed.
-      - [ ] `vehicle_mission/v1`.
+      - [x] `vehicle_mission/v1`.
       - [ ] Pin to a Keelson pre-release that has the interfaces, then merge
             to `main`.
+- [ ] Heading loop: the example vessel weaves above about 1.9 m/s in
+      simulation (diary 2026-12-11). Settle it before any vessel is tuned
+      for more.
 - [ ] `coxswain-manifest` subcommand deriving a SIL manifest from a vessel
       manifest, if hand-kept variants turn out to drift (D-034).
 - [x] Stops as a supervisor input (D-037): the RC kill disarms whoever holds

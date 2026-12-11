@@ -22,20 +22,26 @@ use coxswain_keelson::proto::keelson::interfaces::vehicle_control::{
 use coxswain_keelson::proto::keelson::interfaces::vehicle_lifecycle::{
     ArmResponse, SetModeResponse,
 };
+use coxswain_keelson::proto::keelson::interfaces::vehicle_mission::{
+    ClearMissionResponse, MissionUploadResponse, SetCurrentWaypointResponse,
+};
 use coxswain_keelson::proto::keelson::interfaces::vehicle_navigation::{
     NavigationTarget, NavigationTargetResponse, SetCruiseSpeedRequest, SetCruiseSpeedResponse,
     SetSteeringOrderRequest, SetSteeringOrderResponse, SpeedFrame, TurnDirection, steering_order,
 };
-use coxswain_keelson::proto::keelson::{ControlOwnershipEvent, ControlOwnershipState, Holder};
+use coxswain_keelson::proto::keelson::{
+    ControlOwnershipEvent, ControlOwnershipState, CurrentMissionItem, Holder, Mission,
+};
 use coxswain_keelson::rpc::{Call, Caller, Code};
 use coxswain_keelson::{
     AxisSample, Command, ControlAxisName, GROUP, Mapping, Ownership, Presence, Request, Streams,
     wall_to_proto,
 };
 
+use crate::mission::{MAX_WAYPOINTS, MissionError, Route, Run};
 use crate::{
-    ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, Directive, HelmError,
-    Input, Trigger,
+    ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, HelmError, Input,
+    TickOutput, Trigger,
 };
 
 /// How long a request may wait for the owner's consent.
@@ -110,6 +116,14 @@ pub struct Control {
     /// A cruise speed, and the core's count of ended orders when it was set.
     /// It is part of an order and ends with one.
     cruise: Option<(f64, u32)>,
+    /// The route uploaded last.
+    route: Option<Route>,
+    /// The route started last. Being followed only while its path is the order
+    /// in force.
+    run: Option<Run>,
+    current_item: Option<CurrentMissionItem>,
+    /// Where the vessel is.
+    here: Option<GeoPoint>,
     /// Calls that had their effect. One that was refused had none, and is
     /// judged again when repeated: its token may have arrived since.
     granted: VecDeque<(&'static str, String, ClaimantId)>,
@@ -146,6 +160,10 @@ impl Control {
             mapping: Mapping::default(),
             inputs: [(Input::None, wall); 2],
             cruise: None,
+            route: None,
+            run: None,
+            current_item: None,
+            here: None,
             granted: VecDeque::new(),
             changes: Vec::new(),
             events: Vec::new(),
@@ -208,6 +226,10 @@ impl Control {
         } = command;
         match request {
             Request::GetMapping => call.reply(&self.mapping_in_force(core)),
+            Request::DownloadMission => {
+                let route = self.route.as_ref();
+                call.reply(&route.map(|r| r.mission().clone()).unwrap_or_default());
+            }
             Request::SetMode => call.reply(&SetModeResponse {
                 result: CommandResult::Unsupported as i32,
                 detail: "no modes".into(),
@@ -233,8 +255,15 @@ impl Control {
     }
 
     /// After a core tick.
-    pub fn after_tick(&mut self, d: &Directive, core: &Core, now: Timestamp, wall: SystemTime) {
-        if let Some(change) = self.watch.after_tick(d) {
+    pub fn after_tick(&mut self, out: &TickOutput, core: &Core, now: Timestamp, wall: SystemTime) {
+        if let Some(state) = &out.state {
+            self.here = Some(state.pose.position);
+        }
+        self.current_item = match (self.running(core), out.leg) {
+            (Some(run), Some(leg)) => Some(run.item(leg)),
+            _ => None,
+        };
+        if let Some(change) = self.watch.after_tick(&out.directive) {
             self.record(change, wall, Cause::default());
         }
         if self.pending.as_ref().is_some_and(|p| now >= p.deadline) {
@@ -264,6 +293,11 @@ impl Control {
     /// Conn changes since the last call, for Coxswain's own `conn_event`.
     pub fn take_changes(&mut self) -> Vec<ConnChange> {
         std::mem::take(&mut self.changes)
+    }
+
+    /// The step of the route being followed.
+    pub fn current_mission_item(&self) -> Option<&CurrentMissionItem> {
+        self.current_item.as_ref()
     }
 
     pub fn take_events(&mut self) -> Vec<ControlOwnershipEvent> {
@@ -643,7 +677,37 @@ impl Control {
                     ..Default::default()
                 }))
             }
-            Request::GetMapping | Request::SetMode | Request::Ownership(_) => {
+            Request::UploadMission(mission) => {
+                let (result, detail) = self.upload(mission)?;
+                Ok(Reply::Upload(MissionUploadResponse {
+                    result: result as i32,
+                    detail,
+                    ..Default::default()
+                }))
+            }
+            Request::ClearMission => {
+                if self.running(core).is_some() {
+                    core.order(id, Setpoint::Idle).map_err(helm_refusal)?;
+                }
+                self.route = None;
+                self.run = None;
+                Ok(Reply::ClearMission(ClearMissionResponse {
+                    result: CommandResult::Accepted as i32,
+                    ..Default::default()
+                }))
+            }
+            Request::SetCurrentWaypoint(seq) => {
+                let seq_actual = self.start_route(id, seq, core)?;
+                Ok(Reply::Waypoint(SetCurrentWaypointResponse {
+                    result: CommandResult::Accepted as i32,
+                    seq_actual,
+                    ..Default::default()
+                }))
+            }
+            Request::GetMapping
+            | Request::SetMode
+            | Request::DownloadMission
+            | Request::Ownership(_) => {
                 unreachable!("answered in handle")
             }
         }
@@ -664,7 +728,7 @@ impl Control {
             lat_rad: t.latitude.to_radians(),
             lon_rad: t.longitude.to_radians(),
         };
-        order(core, id, to_target(position, speed))
+        order(core, id, self.to_target(position, speed)?)
     }
 
     fn cruise_speed(
@@ -692,7 +756,7 @@ impl Control {
                 path,
                 speed_mps: new,
             }),
-            Some(Setpoint::StationKeep { position }) => Some(to_target(position, Some(new))),
+            Some(Setpoint::StationKeep { position }) => Some(self.to_target(position, Some(new))?),
             _ => None,
         };
         if let Some(sp) = changed {
@@ -743,6 +807,73 @@ impl Control {
             speed_mps: self.speed_in_force(core).unwrap_or(0.0),
         };
         order(core, id, sp)
+    }
+
+    /// To a position and hold there: at `speed`, or at guidance's own.
+    fn to_target(&self, position: GeoPoint, speed: Option<f64>) -> Result<Setpoint, Refusal> {
+        let Some(speed_mps) = speed else {
+            return Ok(Setpoint::StationKeep { position });
+        };
+        // A path of one point is a station-keep: its speed would be ignored.
+        Ok(Setpoint::FollowPath {
+            path: BoundedList::from_slice(&[self.here()?, position]).expect("two points fit"),
+            speed_mps,
+        })
+    }
+
+    fn here(&self) -> Result<GeoPoint, Refusal> {
+        self.here
+            .ok_or_else(|| Refusal(Code::InvalidState, "no position yet".into()))
+    }
+
+    // ------------------------------------------------------------ routes
+
+    /// The route being followed, if one is.
+    fn running(&self, core: &Core) -> Option<&Run> {
+        let run = self.run.as_ref()?;
+        match core.standing_order() {
+            Some(Setpoint::FollowPath { path, .. }) if path == run.path => Some(run),
+            _ => None,
+        }
+    }
+
+    fn upload(&mut self, mission: Mission) -> Result<(CommandResult, String), Refusal> {
+        match Route::parse(mission) {
+            Ok(route) => {
+                self.route = Some(route);
+                Ok((CommandResult::Accepted, String::new()))
+            }
+            Err(MissionError::Invalid(why)) => refuse(Code::InvalidArgument, why),
+            Err(MissionError::Unsupported(what)) => Ok((CommandResult::Unsupported, what)),
+            Err(MissionError::TooLong) => Ok((
+                CommandResult::Failed,
+                format!("at most {MAX_WAYPOINTS} waypoints"),
+            )),
+        }
+    }
+
+    /// Follows the stored route from its item `seq`, from where the vessel is.
+    fn start_route(&mut self, id: ClaimantId, seq: u32, core: &mut Core) -> Result<u32, Refusal> {
+        let Some(route) = &self.route else {
+            return refuse(Code::InvalidState, "no route");
+        };
+        let Some(run) = route.start(seq, self.here()?) else {
+            return refuse(Code::InvalidArgument, "no waypoint from there on");
+        };
+        let Some(speed_mps) = route.speed_mps().or_else(|| self.speed_in_force(core)) else {
+            return refuse(
+                Code::InvalidState,
+                "no speed: in the route or set_cruise_speed",
+            );
+        };
+        let sp = Setpoint::FollowPath {
+            path: run.path,
+            speed_mps,
+        };
+        core.order(id, sp).map_err(helm_refusal)?;
+        let seq = run.item(0).seq;
+        self.run = Some(run);
+        Ok(seq)
     }
 
     fn cruise(&self, core: &Core) -> Option<f64> {
@@ -882,6 +1013,9 @@ enum Reply {
     Target(NavigationTargetResponse),
     CruiseSpeed(SetCruiseSpeedResponse),
     Steering(SetSteeringOrderResponse),
+    Upload(MissionUploadResponse),
+    ClearMission(ClearMissionResponse),
+    Waypoint(SetCurrentWaypointResponse),
 }
 
 impl Reply {
@@ -892,6 +1026,9 @@ impl Reply {
             Self::Target(r) => call.reply(&r),
             Self::CruiseSpeed(r) => call.reply(&r),
             Self::Steering(r) => call.reply(&r),
+            Self::Upload(r) => call.reply(&r),
+            Self::ClearMission(r) => call.reply(&r),
+            Self::Waypoint(r) => call.reply(&r),
         }
     }
 }
@@ -914,17 +1051,6 @@ fn speed(mps: f32) -> Result<f64, Refusal> {
         Ok(f64::from(mps))
     } else {
         refuse(Code::InvalidArgument, "a speed is at least zero")
-    }
-}
-
-/// To a position and hold there: at `speed`, or at guidance's own.
-fn to_target(position: GeoPoint, speed: Option<f64>) -> Setpoint {
-    match speed {
-        Some(speed_mps) => Setpoint::FollowPath {
-            path: BoundedList::from_slice(&[position]).expect("one point fits"),
-            speed_mps,
-        },
-        None => Setpoint::StationKeep { position },
     }
 }
 

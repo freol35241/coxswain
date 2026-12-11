@@ -61,6 +61,7 @@ fn vessel_advertises_per_keelson_0_6() {
         "control_ownership",
         "vehicle_control",
         "vehicle_lifecycle",
+        "vehicle_mission",
         "vehicle_navigation",
     ] {
         let key = format!("{prefix}/@rpc/{interface}/v1/*/coxswain");
