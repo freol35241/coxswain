@@ -169,18 +169,18 @@ cargo run -p coxswain-hosted -- \
   --listen tcp/127.0.0.1:7447
 ```
 
-The vessel prints one status line per second and serves the Keelson conn
-surface on the zenoh endpoint:
+The vessel prints one status line per second and serves Keelson's
+control interfaces on the zenoh endpoint:
 
 ```json
 {"t_s":5.0,"conn":"unheld","armed":false,"failsafe":null,"lat_deg":57.6747,"lon_deg":11.9058,"surge_mps":0.4,"tick_max_ms":0,"interval_max_ms":100}
 ```
 
-A claimant registers, requests the conn, arms, and streams setpoints over
-zenoh; the setpoint stream doubles as the dead-man heartbeat. The
-`ClaimantClient` in `coxswain-keelson` is the reference implementation,
-and `crates/coxswain-hosted/tests/integration_zenoh.rs` shows the whole
-exchange, including what happens when the claimant disappears.
+A station the manifest declares (`[[claimant]] caller`) takes control, arms,
+and gives orders or streams a joystick over zenoh. `StationClient` in
+`coxswain-keelson` does that from Rust, and
+`crates/coxswain-hosted/tests/integration_zenoh.rs` shows the whole exchange,
+including what happens when the station disappears.
 
 The checked-in signing seed is a test key. Commissioning a real vessel
 means generating your own 32-byte seed; key custody is deliberately still

@@ -13,20 +13,23 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use coxswain_contract::{ClaimantId, ConnState, GeoPoint, Setpoint};
+#[path = "common/station.rs"]
+mod station;
+
+use coxswain_contract::{ClaimantId, ConnState, GeoPoint};
 use coxswain_keelson::proto::core::Envelope;
 use coxswain_keelson::proto::keelson::EmergencyStopState;
 use coxswain_keelson::proto::keelson::emergency_stop_state::State;
 use coxswain_keelson::proto::keelson::interfaces::ErrorResponse;
+use coxswain_keelson::proto::keelson::interfaces::common::CommandResult;
 use coxswain_keelson::proto::keelson::interfaces::emergency_stop::StopRequest;
+use coxswain_keelson::proto::keelson::interfaces::vehicle_control::ControlAxis;
 use coxswain_keelson::rpc::Code;
 use coxswain_keelson::{
-    ClaimantClient, ConnEventCause, ConnReplyResult, Failsafe, Observer, StateUpdate,
+    ConnEventCause, ControlAxisName, Error, Failsafe, Observer, StateUpdate, StationClient, mapping,
 };
 use coxswain_model::LocalFrame;
 use prost::Message;
@@ -137,6 +140,7 @@ fn build_blob() -> (Vec<u8>, String) {
         &format!("{id_line}\nkeelson_base_path = \"{BASE_PATH}\""),
     );
     assert!(source.contains("conn_grant_default      = \"none\""));
+    let source = source + station::STATION_TOML;
     let manifest = coxswain_manifest::compile(&source).expect("patched example compiles");
     let seed: [u8; 32] = SEED.try_into().expect("seed file is 32 bytes");
     let blob = coxswain_manifest::write(&manifest, &seed);
@@ -301,108 +305,21 @@ impl Drop for Harness {
     }
 }
 
-// ------------------------------------------------------------- claimant
+// -------------------------------------------------------------- station
 
-/// Retry an RPC while the reply is a transport timeout (query routing still
-/// settling, vessel still booting); a decoded verdict is returned as is.
-fn rpc(
-    what: &str,
-    call: impl Fn() -> Result<ConnReplyResult, coxswain_keelson::Error>,
-) -> ConnReplyResult {
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match call() {
-            Ok(result) => return result,
-            Err(e) => {
-                assert!(Instant::now() < deadline, "{what}: {e}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
+/// The station, owning the armed vessel.
+fn bring_up(h: &Harness) -> StationClient {
+    let client = station::station(h.client_session(), BASE_PATH, VESSEL_ID);
+    station::own(&client);
+    station::arm(&client);
+    client
 }
 
-/// Publishes the staged setpoint at 2 Hz on its own client; the stream
-/// doubles as the claimant heartbeat, so `pause` is how a test goes silent.
-/// Publish errors are ignored: after the router dies the pump is moot.
-struct Pump {
-    setpoint: Arc<Mutex<Option<Setpoint>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Pump {
-    fn start(session: zenoh::Session) -> Self {
-        let setpoint = Arc::new(Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let staged = Arc::clone(&setpoint);
-        let stopping = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            let client = ClaimantClient::new(session, BASE_PATH, VESSEL_ID, CLAIMANT);
-            while !stopping.load(Ordering::Relaxed) {
-                let current = *staged.lock().unwrap();
-                if let Some(sp) = current {
-                    let _ = client.publish_setpoint(&sp);
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        });
-        Self {
-            setpoint,
-            stop,
-            handle: Some(handle),
-        }
+fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> Code {
+    match result {
+        Err(Error::Refused { code, .. }) => code,
+        other => panic!("not refused: {other:?}"),
     }
-
-    fn set(&self, sp: Setpoint) {
-        *self.setpoint.lock().unwrap() = Some(sp);
-    }
-
-    fn pause(&self) {
-        *self.setpoint.lock().unwrap() = None;
-    }
-}
-
-impl Drop for Pump {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Register, take the conn, start heartbeating, and arm. Arm is retried
-/// while the estimator initializes (RefusedEstimator); a heartbeat lapse
-/// during the retries shows up as NotHolder and is answered by re-requesting
-/// the conn, which the pump then keeps alive.
-fn bring_up(h: &Harness) -> (ClaimantClient, Pump) {
-    let session = h.client_session();
-    let claimant = ClaimantClient::new(session.clone(), BASE_PATH, VESSEL_ID, CLAIMANT);
-    assert_eq!(rpc("register", || claimant.register()), ConnReplyResult::Ok);
-    assert_eq!(
-        rpc("request_conn", || claimant.request_conn()),
-        ConnReplyResult::Ok
-    );
-    let pump = Pump::start(session);
-    pump.set(Setpoint::Idle);
-
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match rpc("arm", || claimant.arm()) {
-            ConnReplyResult::Ok => break,
-            ConnReplyResult::RefusedEstimator => {}
-            ConnReplyResult::NotHolder => {
-                assert_eq!(
-                    rpc("re-request_conn", || claimant.request_conn()),
-                    ConnReplyResult::Ok
-                );
-            }
-            other => panic!("arm refused: {other:?}"),
-        }
-        assert!(Instant::now() < deadline, "arm never succeeded");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    (claimant, pump)
 }
 
 // ------------------------------------------------------------------ tests
@@ -412,14 +329,13 @@ fn bring_up(h: &Harness) -> (ClaimantClient, Pump) {
 #[test]
 fn grant_revoke_failsafe_end_to_end() {
     let h = Harness::spawn("grant");
-    let (claimant, pump) = bring_up(&h);
+    let client = bring_up(&h);
 
     // Drive north for 20 s; the estimator's status lines must show the conn
-    // held, the vessel armed, and the plant actually moving.
-    pump.set(Setpoint::HeadingSpeed {
-        heading_rad: 0.0,
-        speed_mps: 1.5,
-    });
+    // held, the vessel armed, and the plant actually moving. Nothing is sent
+    // meanwhile: the station's token alone keeps the conn.
+    client.set_cruise_speed(1.5).unwrap();
+    assert_eq!(client.set_heading(0.0).unwrap(), CommandResult::Accepted);
     let transit = h.collect_for(Duration::from_secs(20));
     let first_pos = transit
         .iter()
@@ -436,29 +352,38 @@ fn grant_revoke_failsafe_end_to_end() {
     let moved = dist_m(first_pos, last.position().unwrap());
     assert!(moved > 10.0, "moved only {moved:.1} m in 20 s");
 
-    // Direct remote control also crosses Keelson (D-025 overruled): a raw
-    // surge force demand drives the vessel same as HeadingSpeed, bypassing
-    // guidance's control law but not the supervisor or arming.
-    pump.set(Setpoint::DirectEffort(coxswain_contract::ForceDemand {
-        surge_n: 150.0,
-        sway_n: 0.0,
-        yaw_nm: 0.0,
-    }));
-    let direct = h.collect_for(Duration::from_secs(8));
-    let direct_last = direct
-        .last()
-        .expect("no status lines during direct effort leg");
-    assert_eq!(
-        direct_last.conn, "held:7",
-        "conn not held during direct effort leg"
+    // Streams drive her too, bypassing guidance's control law but not the
+    // supervisor or arming.
+    client
+        .set_mapping(mapping([(
+            ControlAxisName::Throttle,
+            ControlAxis {
+                entity_id: "roc".into(),
+                subject: "joystick_y_pct".into(),
+                source_id: "console".into(),
+                ..Default::default()
+            },
+        )]))
+        .unwrap();
+    assert_eq!(refusal(client.set_heading(90.0)), Code::InvalidState);
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        client.publish_percent("joystick_y_pct", 75.0).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let direct = h.collect_for(Duration::from_millis(1));
+    let direct_last = direct.last().expect("no status lines under streams");
+    assert_eq!(direct_last.conn, "held:7", "conn not held under streams");
+    assert!(direct_last.armed, "not armed under streams");
+    assert!(
+        direct_last.surge_mps.unwrap_or(0.0) > 1.8,
+        "surge {:?} m/s: the stream did not push her past the order",
+        direct_last.surge_mps
     );
-    assert!(direct_last.armed, "not armed during direct effort leg");
 
-    // Silence. Within claimant_heartbeat (1 s) plus a couple of 100 ms ticks
-    // the supervisor revokes the conn and latches ClaimantLost; the 1 Hz
-    // status cadence and the pump's 500 ms phase add up to a few seconds of
-    // observation slack.
-    pump.pause();
+    // Silence. The token is still there, but streams speak for themselves:
+    // within claimant_heartbeat (1 s) the supervisor revokes the conn and
+    // latches ClaimantLost; the 1 Hz status cadence adds observation slack.
     let lost = h.wait_for(Duration::from_secs(6), "ClaimantLost", |s| {
         s.conn == "unheld" && s.failsafe.as_deref() == Some("ClaimantLost")
     });
@@ -487,10 +412,9 @@ fn grant_revoke_failsafe_end_to_end() {
 
     // Re-grant after revocation works over the wire; the fresh grant is what
     // clears the latched failsafe.
-    assert_eq!(
-        rpc("re-grant", || claimant.request_conn()),
-        ConnReplyResult::Ok
-    );
+    client.request_control(None).unwrap();
+    let back = h.wait_for(Duration::from_secs(5), "re-grant", |s| s.conn == "held:7");
+    assert_eq!(back.failsafe, None);
 }
 
 /// One call to `emergency_stop/v1` on every executor, as a stopper makes it.
@@ -527,7 +451,7 @@ fn emergency(
 #[test]
 fn emergency_stop_end_to_end() {
     let h = Harness::spawn("estop");
-    let (claimant, pump) = bring_up(&h);
+    let client = bring_up(&h);
     let session = h.client_session();
     let states = session
         .declare_subscriber(format!(
@@ -535,27 +459,25 @@ fn emergency_stop_end_to_end() {
         ))
         .wait()
         .unwrap();
-    pump.set(Setpoint::HeadingSpeed {
-        heading_rad: 0.0,
-        speed_mps: 1.5,
-    });
+    client.set_cruise_speed(1.5).unwrap();
+    client.set_heading(0.0).unwrap();
     h.wait_for(BRING_UP, "under way", |s| {
         s.armed && s.surge_mps.unwrap_or(0.0) > 0.5
     });
 
-    // A stranger: it never registered and holds nothing.
+    // A stranger may stop her.
     let replies = emergency(&session, "stop", "s-1");
     let latched = EmergencyStopState {
         state: State::Latched as i32,
         request_id: "s-1".into(),
     };
     assert_eq!(replies, [Ok(latched.clone())]);
-    // The pump still streams: its setpoints keep the conn and drive nothing.
+    // The owner keeps the conn and may do nothing with it.
     let stopped = h.wait_for(Duration::from_secs(5), "stopped", |s| !s.armed);
     assert_eq!(stopped.failsafe.as_deref(), Some("Stop"));
     let later = h.collect_for(Duration::from_secs(3));
     assert!(later.iter().all(|s| !s.armed && s.conn == "held:7"));
-    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::RefusedStop);
+    assert_eq!(refusal(client.arm(true)), Code::InvalidState);
 
     // Everyone reading the bus sees it latched.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -572,42 +494,50 @@ fn emergency_stop_end_to_end() {
         }
     }
 
-    let replies = emergency(&session, "reset", "another");
+    // A stranger may not let her go again, nor may anyone by another name.
+    let replies = emergency(&session, "reset", "s-1");
     assert_eq!(
         replies[0].as_ref().unwrap_err().code,
-        Code::InvalidState as i32
+        Code::PermissionDenied as i32
     );
-    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::RefusedStop);
-
-    let replies = emergency(&session, "reset", "s-1");
-    assert_eq!(replies[0].as_ref().unwrap().state, State::Clear as i32);
+    let reset = |id: &str| {
+        client.call::<EmergencyStopState>(
+            "emergency_stop/v1",
+            "reset",
+            &StopRequest {
+                request_id: id.into(),
+            },
+        )
+    };
+    assert_eq!(refusal(reset("another")), Code::InvalidState);
+    assert_eq!(refusal(client.arm(true)), Code::InvalidState);
+    assert_eq!(reset("s-1").unwrap().state, State::Clear as i32);
     let after = h.collect_for(Duration::from_secs(3));
     assert!(after.iter().all(|s| !s.armed), "a reset re-arms nothing");
     assert_eq!(after.last().unwrap().failsafe, None);
-    assert_eq!(rpc("arm", || claimant.arm()), ConnReplyResult::Ok);
+    assert_eq!(station::try_arm(&client).0, CommandResult::Accepted);
+    // The order the stop ended stays ended.
+    let idle = h.collect_for(Duration::from_secs(4));
+    assert!(idle.last().unwrap().armed);
+    assert!(idle.last().unwrap().surge_mps.unwrap() < 0.5);
 }
 
-/// D-008 as an assertion: kill the router mid-scenario and the vessel holds
-/// station on its own authority without missing a tick deadline.
 /// Fused state goes out under the `coxswain` producer, as
 /// `coxswain/estimator`, so a Keelson consumer can attribute it to the
 /// producer whose liveliness tokens the vessel declares.
-/// Conn changes arrive as events with their cause, and an unregistering
-/// holder releases the conn and frees its slot (D-038).
+/// Conn changes arrive as events with their cause (D-038).
 #[test]
-fn conn_events_and_unregister_end_to_end() {
+fn conn_events_end_to_end() {
     let h = Harness::spawn("events");
     let mut observer = Observer::new(h.client_session(), BASE_PATH, VESSEL_ID);
     let events = observer.subscribe_conn_events().unwrap();
-    let (claimant, pump) = bring_up(&h);
+    let client = bring_up(&h);
 
     let next = |what: &str| {
         events
             .recv_timeout(BRING_UP)
             .unwrap_or_else(|_| panic!("no conn_event: {what}"))
     };
-    // bring_up may re-request while the estimator initializes, so skip to
-    // the arming.
     let armed = loop {
         let e = next("armed");
         if e.cause == ConnEventCause::Armed {
@@ -617,13 +547,9 @@ fn conn_events_and_unregister_end_to_end() {
     assert_eq!(armed.conn, ConnState::Held(CLAIMANT));
     assert!(armed.armed);
 
-    assert_eq!(
-        rpc("unregister", || claimant.unregister()),
-        ConnReplyResult::Ok
-    );
-    pump.pause();
-    let gone = next("unregistered");
-    assert_eq!(gone.cause, ConnEventCause::Unregistered);
+    client.release_control(None).unwrap();
+    let gone = next("released");
+    assert_eq!(gone.cause, ConnEventCause::Released);
     assert_eq!(gone.conn, ConnState::Unheld);
     assert_eq!(gone.previous_holder, Some(CLAIMANT));
     // Released while armed: the vessel holds station on its own authority.
@@ -632,8 +558,19 @@ fn conn_events_and_unregister_end_to_end() {
         (lost.cause, lost.failsafe),
         (ConnEventCause::Failsafe, Failsafe::ClaimantLost)
     );
-    // The slot is free: the same id can register again.
-    assert_eq!(rpc("register", || claimant.register()), ConnReplyResult::Ok);
+
+    // A station that only gave orders and goes: its token goes with it.
+    client.request_control(None).unwrap();
+    assert_eq!(next("granted").cause, ConnEventCause::Granted);
+    drop(client);
+    let lost = loop {
+        let e = next("holder lost");
+        if e.cause != ConnEventCause::Failsafe {
+            break e;
+        }
+    };
+    assert_eq!(lost.cause, ConnEventCause::HolderLost);
+    assert_eq!(lost.conn, ConnState::Unheld);
 }
 
 #[test]
@@ -660,10 +597,12 @@ fn fused_state_is_published_under_the_coxswain_producer() {
     }
 }
 
+/// D-008 as an assertion: kill the router mid-scenario and the vessel holds
+/// station on its own authority without missing a tick deadline.
 #[test]
 fn d008_kill_zenohd_vessel_holds_station() {
     let mut h = Harness::spawn("d008");
-    let (_claimant, pump) = bring_up(&h);
+    let client = bring_up(&h);
 
     // Station-keep at the current estimated position and let it settle.
     let here = h
@@ -672,7 +611,9 @@ fn d008_kill_zenohd_vessel_holds_station() {
         })
         .position()
         .unwrap();
-    pump.set(Setpoint::StationKeep { position: here });
+    client
+        .set_target(here.lat_rad.to_degrees(), here.lon_rad.to_degrees())
+        .unwrap();
     let settled = h.collect_for(Duration::from_secs(10));
     let hold = settled
         .iter()
@@ -711,19 +652,12 @@ fn d008_kill_zenohd_vessel_holds_station() {
         "tick interval reached {max_interval:.0} ms"
     );
     // Conn interpretation: the supervisor never yields authority anywhere.
-    // Once the heartbeat bound elapses it revokes the conn itself and holds
-    // station under ClaimantLost; with the router dead no claimant can take
-    // the conn back. If the bound had not yet elapsed at the last line the
-    // conn is still formally held. Either way authority stayed onboard.
+    // The owner's token goes with the link, so the supervisor revokes the conn
+    // itself and holds station under ClaimantLost; with the router dead no
+    // claimant can take it back.
     let last = after.last().unwrap();
-    let lost = last.conn == "unheld" && last.failsafe.as_deref() == Some("ClaimantLost");
-    let held = last.conn == "held:7";
-    assert!(
-        lost || held,
-        "unexpected end state: conn={} failsafe={:?}",
-        last.conn,
-        last.failsafe
-    );
+    assert_eq!(last.conn, "unheld");
+    assert_eq!(last.failsafe.as_deref(), Some("ClaimantLost"));
     // Still alive; the harness kills it on drop.
     assert!(
         h.vessel.try_wait().unwrap().is_none(),

@@ -1,95 +1,10 @@
-// Coxswain-specific conn protocol messages. Keelson has no claim/grant
-// doctrine of its own (commands are RPCs, that is all), so these types are
-// ours; candidate to propose upstream once the shape has settled.
+// Coxswain-specific telemetry: the conn, arming and failsafe in one message,
+// and the manifest's identity. Keelson's control ownership says who holds the
+// conn, not whether the vessel is armed.
 
 syntax = "proto3";
 
-import "google/protobuf/timestamp.proto";
-
 package coxswain;
-
-// Body of every conn RPC (conn_register, conn_request, conn_release,
-// conn_unregister, vehicle_arm, vehicle_disarm). Claimant ids are u16 on the vessel side;
-// values above 65535 are rejected at the adapter.
-message ConnRequest {
-  uint32 claimant_id = 1;
-}
-
-message ConnReply {
-  enum Result {
-    OK = 0;
-    ALREADY_REGISTERED = 1;
-    REGISTRY_FULL = 2;
-    CONN_HELD = 3;
-    NOT_HOLDER = 4;
-    UNREGISTERED = 5;
-    REFUSED_ESTIMATOR = 6;
-    REFUSED_VOLTAGE = 7;
-    REFUSED_POSITION = 8;
-    ERROR = 9;
-    REFUSED_POWER_STALE = 10;
-    // A stop source is engaged (D-037).
-    REFUSED_STOP = 11;
-    // The claimant is pre-registered and cannot unregister (D-038).
-    PERMANENT = 12;
-    // The id belongs to a claimant on the conn node, which nothing on the
-    // bus may speak as (D-040).
-    RESERVED = 13;
-  }
-  Result result = 1;
-}
-
-// One guidance setpoint from the conn holder. The continuous setpoint stream
-// doubles as the claimant heartbeat (Keelson dead-man doctrine).
-message SetpointMsg {
-  google.protobuf.Timestamp timestamp = 1;
-
-  message Idle {}
-
-  message HeadingSpeed {
-    double heading_rad = 1;
-    double speed_mps = 2;
-  }
-
-  // A turn order (D-039): rate of turn, positive to starboard.
-  message TurnRateSpeed {
-    double rate_radps = 1;
-    double speed_mps = 2;
-  }
-
-  message StationKeep {
-    double lat_deg = 1;
-    double lon_deg = 2;
-  }
-
-  message Waypoint {
-    double lat_deg = 1;
-    double lon_deg = 2;
-  }
-
-  message FollowPath {
-    repeated Waypoint waypoints = 1;
-    double speed_mps = 2;
-  }
-
-  // A remote teleoperator's raw generalized-force demand, subject to the
-  // same conn/arming authority as any other setpoint (D-025 overruled: this
-  // is no longer local-only to the conn node's RC input).
-  message DirectEffort {
-    double surge_n = 1;
-    double sway_n = 2;
-    double yaw_nm = 3;
-  }
-
-  oneof setpoint {
-    Idle idle = 2;
-    HeadingSpeed heading_speed = 3;
-    StationKeep station_keep = 4;
-    FollowPath follow_path = 5;
-    DirectEffort direct_effort = 6;
-    TurnRateSpeed turn_rate_speed = 7;
-  }
-}
 
 message ConnStateMsg {
   bool held = 1;
@@ -115,7 +30,7 @@ message ConnEventMsg {
     GRANTED = 0;
     PREEMPTED = 1;
     RELEASED = 2;
-    UNREGISTERED = 3;
+    reserved 3;
     HOLDER_LOST = 4;
     ARMED = 5;
     DISARMED = 6;
@@ -123,6 +38,7 @@ message ConnEventMsg {
     // A failsafe cause appeared, changed or cleared; `failsafe` says which
     // is now in force.
     FAILSAFE = 8;
+    HANDED_OVER = 9;
   }
   bool held = 1;
   uint32 holder = 2;

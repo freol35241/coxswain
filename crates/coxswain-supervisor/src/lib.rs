@@ -11,7 +11,7 @@ mod geofence;
 mod helm;
 
 use helm::Helm;
-pub use helm::{Axes, Axis, HelmError};
+pub use helm::{Axes, Axis, HelmError, Input};
 
 use coxswain_contract::{
     AUTONOMY, ArmingState, ClaimantId, ConnGrantDefault, ConnState, EstimatorHealth, GeoPoint,
@@ -133,6 +133,8 @@ pub struct Supervisor {
     silence_stop: bool,
     /// What the holder has in force (D-041).
     helm: Helm,
+    /// See `orders_ended`.
+    orders_ended: u32,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -178,6 +180,7 @@ impl Supervisor {
             stops: [StopInput::default(); MAX_STOP_SOURCES],
             silence_stop: false,
             helm: Helm::Empty,
+            orders_ended: 0,
         }
     }
 
@@ -285,10 +288,55 @@ impl Supervisor {
         // failsafe: someone answers for the vessel again.
         self.claimant_lost = None;
         if self.arming == ArmingState::Disarmed {
-            self.helm.end_order();
+            self.end_order();
+        }
+        // With no order in force, what the old holder set up for its next one
+        // goes too.
+        if !matches!(self.helm, Helm::Order(_)) {
+            self.orders_ended = self.orders_ended.wrapping_add(1);
         }
         let axes = if self.stopped() { Axes::NONE } else { axes };
-        self.helm = self.helm.connect(axes, false, now);
+        self.connect_axes(axes, false, now);
+    }
+
+    fn connect_axes(&mut self, axes: Axes, same_holder: bool, now: Timestamp) {
+        self.helm = self.helm.connect(axes, same_holder, now);
+        if axes != Axes::NONE {
+            self.orders_ended = self.orders_ended.wrapping_add(1);
+        }
+    }
+
+    fn end_order(&mut self) {
+        self.helm.end_order();
+        self.orders_ended = self.orders_ended.wrapping_add(1);
+    }
+
+    fn clear_helm(&mut self) {
+        self.helm = Helm::Empty;
+        self.orders_ended = self.orders_ended.wrapping_add(1);
+    }
+
+    /// The order in force.
+    pub fn standing_order(&self) -> Option<Setpoint> {
+        match self.helm {
+            Helm::Order(sp) => Some(sp),
+            _ => None,
+        }
+    }
+
+    /// Changes whenever an order in force would have ended. A part of an
+    /// order kept elsewhere, such as a speed for the next heading, must not
+    /// outlive that either.
+    pub fn orders_ended(&self) -> u32 {
+        self.orders_ended
+    }
+
+    /// What is arriving on `axis`.
+    pub fn input(&self, axis: Axis, now: Timestamp) -> Input {
+        match &self.helm {
+            Helm::Streams(streams) => streams.input(axis, self.cfg.stream_stale_after, now),
+            _ => Input::None,
+        }
     }
 
     fn may_steer(&self, id: ClaimantId) -> Result<(), HelmError> {
@@ -318,10 +366,10 @@ impl Supervisor {
     /// alone prove the holder alive: `heartbeat` does not.
     pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
         self.may_steer(id)?;
-        if let Some(c) = self.claimant_mut(id) {
-            c.last_heartbeat = Some(now);
+        if axes != Axes::NONE {
+            let _ = self.heartbeat(id, now);
         }
-        self.helm = self.helm.connect(axes, true, now);
+        self.connect_axes(axes, true, now);
         Ok(())
     }
 
@@ -330,13 +378,17 @@ impl Supervisor {
         self.conn == ConnState::Held(id) && matches!(self.helm, Helm::Streams(_))
     }
 
-    /// One sample of a claimant's stream. A heartbeat from anyone; it steers
-    /// only where the holder connected it. A non-finite one is no sample.
+    /// One sample of a claimant's stream. It steers only where the holder
+    /// connected it. It is a heartbeat there too, and under a stop, which ends
+    /// the connection and not the holder; a stream left over from before the
+    /// stop proves nothing once that is released. A non-finite one is no sample.
     pub fn sample(&mut self, id: ClaimantId, axis: Axis, value: f64, now: Timestamp) {
         if !value.is_finite() {
             return;
         }
-        let _ = self.heartbeat(id, now);
+        if self.stopped() || self.connected(id) {
+            let _ = self.heartbeat(id, now);
+        }
         if self.conn == ConnState::Held(id)
             && let Helm::Streams(streams) = &mut self.helm
         {
@@ -349,7 +401,7 @@ impl Supervisor {
             return Err(ClaimError::NotHolder);
         }
         self.conn = ConnState::Unheld;
-        self.helm = Helm::Empty;
+        self.clear_helm();
         // Releasing while armed abandons a vessel that can actuate: same
         // semantics as a lost claimant, it holds station on its own
         // authority (D-008). A clean release while disarmed just returns
@@ -405,7 +457,7 @@ impl Supervisor {
             self.arming = ArmingState::Disarmed;
             // Here as well as in `tick`: a stop engaged and released between
             // two ticks still ends what was in force.
-            self.helm = Helm::Empty;
+            self.clear_helm();
         }
     }
 
@@ -454,7 +506,7 @@ impl Supervisor {
             return Err(ArmError::NotHolder);
         }
         self.arming = ArmingState::Disarmed;
-        self.helm.end_order();
+        self.end_order();
         Ok(())
     }
 
@@ -519,7 +571,7 @@ impl Supervisor {
             };
             if stale {
                 self.conn = ConnState::Unheld;
-                self.helm = Helm::Empty;
+                self.clear_helm();
                 self.claimant_lost = Some(self.hold_setpoint());
             }
         }
@@ -601,7 +653,7 @@ impl Supervisor {
         let stopped = self.stopped();
         if stopped {
             self.arming = ArmingState::Disarmed;
-            self.helm = Helm::Empty;
+            self.clear_helm();
         }
 
         if critical_voltage {
@@ -609,7 +661,7 @@ impl Supervisor {
             // battery ends worse than drifting. Disarming persists after
             // the voltage recovers; re-arming is the holder's call.
             self.arming = ArmingState::Disarmed;
-            self.helm.end_order();
+            self.end_order();
         }
 
         let failsafe = if stopped {

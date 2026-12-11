@@ -65,8 +65,8 @@ fn handle(server: &mut CommandServer, latch: &mut EmergencyLatch, n: usize) -> V
         assert!(Instant::now() < deadline, "{} of {n} calls", reports.len());
         for event in server.poll() {
             match event {
-                Event::Emergency(call) => reports.push(latch.handle(call)),
-                Event::Conn(event, _) => panic!("unexpected {event:?}"),
+                Event::Emergency(call) => reports.push(latch.handle(call, |_| true)),
+                _ => panic!("not an emergency call"),
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -95,7 +95,7 @@ fn clear() -> Answer {
 #[test]
 fn stop_then_reset() {
     let session = isolated_session();
-    let mut server = CommandServer::new(&session, "cox_test", "estop", &[]).unwrap();
+    let mut server = CommandServer::new(&session, "cox_test", "estop").unwrap();
     let mut latch = EmergencyLatch::new();
     assert_eq!(Ok(latch.state()), clear());
 
@@ -131,7 +131,7 @@ fn stop_then_reset() {
 #[test]
 fn every_stopper_is_answered() {
     let session = isolated_session();
-    let mut server = CommandServer::new(&session, "cox_test", "estop", &[]).unwrap();
+    let mut server = CommandServer::new(&session, "cox_test", "estop").unwrap();
     let mut latch = EmergencyLatch::new();
     let a = send(&session, "stop", named("a"));
     let b = send(&session, "stop", named("b"));
@@ -144,7 +144,7 @@ fn every_stopper_is_answered() {
 #[test]
 fn a_stop_without_a_request_id_latches_nothing() {
     let session = isolated_session();
-    let mut server = CommandServer::new(&session, "cox_test", "estop", &[]).unwrap();
+    let mut server = CommandServer::new(&session, "cox_test", "estop").unwrap();
     for payload in [named(""), vec![], vec![0xff; 3]] {
         let rx = send(&session, "stop", payload);
         assert_eq!(answer(&rx).unwrap_err().code, Code::InvalidArgument as i32);

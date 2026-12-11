@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use coxswain_contract::{
-    BoundedList, ClaimantId, ClaimantPriority, ConnGrantDefault, EffectorConfig, EffectorId,
-    EffectorKind, EstimatorConfig, Fossen3DofParams, GeoPoint, GeofenceAction, GeofenceConfig,
-    License, MAX_EFFECTORS, MAX_STOP_SOURCES, ModelParams, SensorConfig, SensorId, SensorRole,
-    StopSource, StopSourceConfig, SupervisorConfig, VesselConfig,
+    AUTONOMY, BoundedList, ClaimantId, ClaimantPriority, ConnGrantDefault, EffectorConfig,
+    EffectorId, EffectorKind, EstimatorConfig, Fossen3DofParams, GeoPoint, GeofenceAction,
+    GeofenceConfig, License, MAX_EFFECTORS, MAX_STOP_SOURCES, ModelParams, SensorConfig, SensorId,
+    SensorRole, StopSource, StopSourceConfig, SupervisorConfig, VesselConfig,
 };
 use coxswain_cyphal::{NODE_ID_MAX, SUBJECT_ID_MAX};
 
@@ -21,8 +21,9 @@ use crate::toml_model::{
 };
 use crate::types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
-    CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, Nmea0183Quirks,
-    Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION, SensorEntry,
+    CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,
+    Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION,
+    SensorEntry, StationEntry,
 };
 
 /// Board profiles (D-016): the ports a manifest may reference. A sensor's
@@ -101,6 +102,20 @@ pub enum ValidateError {
     /// D-025: two `[[claimant]]` entries declare the same runtime
     /// `ClaimantId`.
     DuplicateClaimantId(u16),
+    /// A `[[claimant]]`'s `caller` or `may_reset` (D-041).
+    Claimant {
+        id: u16,
+        why: &'static str,
+    },
+    /// Callers are declared and none may clear an emergency stop (D-041).
+    NobodyMayReset,
+    /// Autonomy holds the conn at boot under no caller: nobody could give it
+    /// up for it, and it is never lost (D-041).
+    BootHolderHasNoCaller,
+    /// `[helm]` maxima must be strictly positive and finite.
+    HelmMaximumNotPositive {
+        field: &'static str,
+    },
     /// Below `STREAM_STALE_MIN_MS` a live stream would look stale, and past `claimant_heartbeat_ms`
     /// the owner is lost first (D-041).
     StreamStaleOutOfRange {
@@ -365,6 +380,20 @@ impl std::fmt::Display for ValidateError {
                 "stream_stale_ms {stream_stale_ms} must be at least {STREAM_STALE_MIN_MS} and at most \
                  claimant_heartbeat_ms {claimant_heartbeat_ms}"
             ),
+            Self::Claimant { id, why } => write!(f, "claimant {id}: {why}"),
+            Self::NobodyMayReset => write!(
+                f,
+                "claimants declare a caller but none has may_reset, so nobody could clear an \
+                 emergency stop"
+            ),
+            Self::BootHolderHasNoCaller => write!(
+                f,
+                "conn_grant_default is \"autonomy\" and other claimants have a caller, so claimant \
+                 0 needs one too: nobody could ask it for the conn"
+            ),
+            Self::HelmMaximumNotPositive { field } => {
+                write!(f, "helm.{field} must be strictly positive and finite")
+            }
             Self::DuplicateClaimantId(id) => write!(f, "duplicate claimant id {id}"),
             Self::ActuationDoublyDeclared => {
                 write!(
@@ -1102,6 +1131,8 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
     self_sufficiency(m, &bus_by_id)?;
 
     let rc = build_rc(m.rc.as_ref(), &bus_by_id, &claimant_ids)?;
+    let stations = stations(m)?;
+    let helm = build_helm(m)?;
     let base_path = m
         .manifest
         .keelson_base_path
@@ -1135,6 +1166,8 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
         actuator_nodes,
         effectors,
         rc,
+        stations,
+        helm,
     })
 }
 
@@ -1212,6 +1245,91 @@ fn claimant_priorities(
             })?;
     }
     Ok(priorities)
+}
+
+/// Keelson's `{entity_id}/{source_id}`: at least two chunks of lowercase
+/// letters, digits, `_`, `-` and `.`.
+fn valid_caller(caller: &str) -> bool {
+    caller.contains('/')
+        && caller.split('/').all(|chunk| {
+            !chunk.is_empty()
+                && chunk
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
+        })
+}
+
+/// The claimants that command over Keelson (D-041).
+fn stations(m: &ManifestToml) -> Result<BoundedList<StationEntry, 8>, ValidateError> {
+    let rc = m.rc.as_ref().and_then(|rc| rc.claimant.as_ref());
+    // Coxswain's own identity, whose liveliness token is always there: a
+    // claimant under it would never be lost.
+    let own = format!("{}/coxswain", m.manifest.vessel_id);
+    let mut callers = HashSet::new();
+    let mut stations = BoundedList::new();
+    // The supervisor registers these beside `AUTONOMY`, and RC.
+    let mut registered = 1 + usize::from(rc.is_some());
+    for c in &m.claimants {
+        let err = |why| ValidateError::Claimant { id: c.id, why };
+        let Some(caller) = c.caller.as_deref() else {
+            if c.may_reset {
+                return Err(err("may_reset needs a caller"));
+            }
+            continue;
+        };
+        if !valid_caller(caller) {
+            return Err(err(
+                "caller must be entity/source in lowercase letters, digits, '_', '-' and '.'",
+            ));
+        }
+        if caller == own || caller.starts_with(&format!("{own}/")) {
+            return Err(err("caller is the vessel's own"));
+        }
+        if !callers.insert(caller) {
+            return Err(err("caller is another claimant's"));
+        }
+        if rc.is_some_and(|rc| rc.id == c.id) {
+            return Err(err("the RC claimant cannot have a caller"));
+        }
+        registered += usize::from(ClaimantId(c.id) != AUTONOMY);
+        let too_many = ValidateError::TooMany {
+            what: "claimants",
+            max: 8,
+        };
+        if registered > 8 {
+            return Err(too_many);
+        }
+        stations
+            .push(StationEntry {
+                id: c.id,
+                caller: fx("claimant.caller", caller)?,
+                may_reset: c.may_reset,
+            })
+            .map_err(|_| too_many)?;
+    }
+    if !stations.is_empty() && !stations.iter().any(|s| s.may_reset) {
+        return Err(ValidateError::NobodyMayReset);
+    }
+    if !stations.is_empty()
+        && matches!(m.supervisor.conn_grant_default, ConnGrantToml::Autonomy)
+        && !stations.iter().any(|s| ClaimantId(s.id) == AUTONOMY)
+    {
+        return Err(ValidateError::BootHolderHasNoCaller);
+    }
+    Ok(stations)
+}
+
+fn build_helm(m: &ManifestToml) -> Result<Option<HelmEntry>, ValidateError> {
+    let Some(h) = &m.helm else { return Ok(None) };
+    for (field, value) in [("max_surge_n", h.max_surge_n), ("max_yaw_nm", h.max_yaw_nm)] {
+        if !(value.is_finite() && value > 0.0) {
+            return Err(ValidateError::HelmMaximumNotPositive { field });
+        }
+    }
+    Ok(Some(HelmEntry {
+        max_surge_n: h.max_surge_n,
+        max_yaw_nm: h.max_yaw_nm,
+    }))
 }
 
 fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {

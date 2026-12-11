@@ -691,3 +691,109 @@ fn host_tool_compiles_and_inspects() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------------------- stations (D-041)
+
+/// The example with its autonomy claimant given these fields.
+fn with_autonomy(fields: &str) -> String {
+    patched(
+        "name     = \"autonomy\"",
+        &format!("name     = \"autonomy\"\n{fields}"),
+    )
+}
+
+#[test]
+fn stations_compile() {
+    let src = with_autonomy("caller = \"sv-aurora/nav\"\nmay_reset = true")
+        + "\n[helm]\nmax_surge_n = 100.0\nmax_yaw_nm = 50.0\n";
+    let m = coxswain_manifest::compile(&src).unwrap();
+    let stations = m.stations.as_slice();
+    assert_eq!(stations.len(), 1);
+    assert_eq!(
+        (
+            stations[0].id,
+            stations[0].caller.as_str(),
+            stations[0].may_reset
+        ),
+        (0, "sv-aurora/nav", true)
+    );
+    assert_eq!(m.helm.unwrap().max_surge_n, 100.0);
+    // Survives the blob.
+    let blob = coxswain_manifest::write(&m, &seed());
+    let read = coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())).unwrap();
+    assert_eq!(read.stations, m.stations);
+    assert_eq!(read.helm, m.helm);
+
+    let m = coxswain_manifest::compile(EXAMPLE).unwrap();
+    assert!(m.stations.is_empty() && m.helm.is_none());
+}
+
+#[test]
+fn bad_stations_are_refused() {
+    for fields in [
+        "caller = \"aurora\"\nmay_reset = true",
+        "caller = \"Aurora/nav\"\nmay_reset = true",
+        "caller = \"aurora/*\"\nmay_reset = true",
+        // The vessel's own token would keep these alive for ever.
+        "caller = \"example-vessel-01/coxswain\"\nmay_reset = true",
+        "caller = \"example-vessel-01/coxswain/nav\"\nmay_reset = true",
+        "may_reset = true",
+    ] {
+        assert!(
+            matches!(
+                expect_invalid(&with_autonomy(fields)),
+                ValidateError::Claimant { id: 0, .. }
+            ),
+            "{fields}"
+        );
+    }
+    assert_eq!(
+        expect_invalid(&with_autonomy("caller = \"a/b\"")),
+        ValidateError::NobodyMayReset
+    );
+    let twice = with_autonomy("caller = \"a/b\"\nmay_reset = true")
+        + "\n[[claimant]]\nname = \"x\"\nid = 5\npriority = 0\ncaller = \"a/b\"\n";
+    assert!(matches!(
+        expect_invalid(&twice),
+        ValidateError::Claimant { id: 5, .. }
+    ));
+    // One more than the supervisor can register beside AUTONOMY.
+    let mut many = EXAMPLE.replace(
+        "name     = \"rc\"\nid       = 1\npriority = 100",
+        "name = \"x\"\nid = 99\npriority = 0",
+    );
+    many = many.replace(
+        "name     = \"autonomy\"\nid       = 0",
+        "name = \"first\"\nid = 10\ncaller = \"a/first\"\nmay_reset = true",
+    );
+    for id in 11..18 {
+        many += &format!(
+            "\n[[claimant]]\nname = \"x\"\nid = {id}\npriority = 0\ncaller = \"a/c{id}\"\n"
+        );
+    }
+    assert!(matches!(
+        expect_invalid(&many),
+        ValidateError::TooMany {
+            what: "claimants",
+            ..
+        }
+    ));
+    let anchor = "conn_grant_default      = \"none\"";
+    let boot = format!(
+        "{}\n[[claimant]]\nname = \"x\"\nid = 5\npriority = 0\ncaller = \"a/b\"\nmay_reset = true\n",
+        patched(anchor, "conn_grant_default = \"autonomy\"")
+    );
+    assert_eq!(expect_invalid(&boot), ValidateError::BootHolderHasNoCaller);
+    let named = boot.replace(
+        "name     = \"autonomy\"",
+        "name = \"autonomy\"\ncaller = \"a/nav\"",
+    );
+    assert!(coxswain_manifest::compile(&named).is_ok());
+    let helm = format!("{EXAMPLE}\n[helm]\nmax_surge_n = 0.0\nmax_yaw_nm = 50.0\n");
+    assert_eq!(
+        expect_invalid(&helm),
+        ValidateError::HelmMaximumNotPositive {
+            field: "max_surge_n"
+        }
+    );
+}

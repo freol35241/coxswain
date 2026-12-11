@@ -2145,3 +2145,60 @@ fn a_non_finite_sample_is_no_sample() {
     }
     assert_eq!(quiet_tick(&mut sup, 1200).conn, ConnState::Unheld);
 }
+
+/// What goes with an order without being one, such as a cruise speed, is told
+/// when to go.
+#[test]
+fn orders_ended_counts_every_ending() {
+    let mut sup = cruising();
+    let mut seen = sup.orders_ended();
+    let mut ended = |sup: &Supervisor| {
+        let before = std::mem::replace(&mut seen, sup.orders_ended());
+        before != sup.orders_ended()
+    };
+    // A new order, a tick and a transfer under way leave it alone.
+    sup.order(AUTONOMY, cruise()).unwrap();
+    quiet_tick(&mut sup, 1);
+    sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
+    assert!(!ended(&sup));
+    assert_eq!(sup.standing_order(), Some(cruise()));
+
+    sup.connect(OTHER, Axes::ALL, ts(1)).unwrap();
+    assert!(ended(&sup), "streams");
+    assert_eq!(sup.standing_order(), None);
+    sup.connect(OTHER, Axes::NONE, ts(1)).unwrap();
+    ended(&sup);
+    // The new holder must not steer by what the old one had set up.
+    sup.hand_over(OTHER, AUTONOMY, Axes::NONE, ts(1)).unwrap();
+    assert!(ended(&sup), "a transfer with no order in force");
+    sup.disarm(AUTONOMY).unwrap();
+    assert!(ended(&sup), "disarm");
+    sup.stop_report(StopSource::Rc, true, ts(1));
+    assert!(ended(&sup), "stop");
+    sup.stop_report(StopSource::Rc, false, ts(1));
+    sup.release_conn(AUTONOMY).unwrap();
+    assert!(ended(&sup), "release");
+}
+
+/// A stream from before a stop is no sign of life after it.
+#[test]
+fn a_disconnected_stream_proves_nothing() {
+    let mut sup = steering();
+    sup.stop_report(StopSource::External, true, ts(1));
+    sup.sample(AUTONOMY, Axis::Surge, 10.0, ts(900));
+    sup.stop_report(StopSource::External, false, ts(900));
+    sup.order(AUTONOMY, cruise()).unwrap();
+    sup.sample(AUTONOMY, Axis::Surge, 10.0, ts(1_500));
+    assert_eq!(
+        quiet_tick(&mut sup, 900 + HB_MS).conn,
+        ConnState::Held(AUTONOMY)
+    );
+    assert_eq!(quiet_tick(&mut sup, 901 + HB_MS).conn, ConnState::Unheld);
+}
+
+#[test]
+fn disconnecting_is_not_a_heartbeat() {
+    let mut sup = cruising();
+    sup.connect(AUTONOMY, Axes::NONE, ts(900)).unwrap();
+    assert_eq!(quiet_tick(&mut sup, HB_MS + 1).conn, ConnState::Unheld);
+}

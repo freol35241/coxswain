@@ -47,10 +47,11 @@ in DECISIONS.md; this file only fixes the vocabulary.
   (invariant 2).
 - **Supervisor.** The onboard function that owns the conn: grants, refuses,
   preempts by manifest-declared priority (D-025), and fails safe.
-- **Claimant.** A command source that must be granted the conn: it registers,
-  requests the conn, arms, and streams setpoints, the stream doubling as its
-  heartbeat. RC, teleoperation, and autonomy are claimants. Losing one is a
+- **Claimant.** A command source that must be granted the conn before it can arm
+  or steer. RC, teleoperation, and autonomy are claimants. Losing one is a
   supervisor event.
+- **Station.** A claimant that commands over Keelson, known by its `caller`
+  (D-041).
 - **Order, stream.** The two ways a claimant that holds the conn steers
   (D-041). An order stands until replaced. A stream is connected, and counts
   only while its samples arrive: RC sticks, a joystick.
@@ -67,9 +68,8 @@ in DECISIONS.md; this file only fixes the vocabulary.
 Three different things share the name:
 
 - **Keelson adapter.** `coxswain-keelson`: Coxswain's external interface; what
-  Keelson calls a connector. It publishes telemetry and serves the claimant
-  protocol, implementing Keelson's standard interfaces and translating to the
-  contract crate, representation only, never authority (D-035).
+  Keelson calls a connector. It publishes telemetry and serves Keelson's
+  standard interfaces, translating to the contract crate, representation only, never authority (D-035).
 - **Keelson bus.** The `keelson` bus kind (D-034): sensors and effectors carried
   over zenoh. External by path class.
 - **Keelson messages.** The wire format: subjects, payloads, keyspace. Pinned to

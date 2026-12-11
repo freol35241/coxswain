@@ -57,6 +57,8 @@
 
 mod common;
 use common::Reaped;
+#[path = "common/station.rs"]
+mod station;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -70,10 +72,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use coxswain_contract::{
-    ActuatorOutputs, BoundedList, ClaimantId, EffectorConfig, EffectorId, EffectorKind,
-    ForceDemand, GeoPoint, Setpoint, Timestamp,
+    ActuatorOutputs, BoundedList, EffectorConfig, EffectorId, EffectorKind, GeoPoint, Timestamp,
 };
-use coxswain_keelson::{ClaimantClient, ConnReplyResult};
+use coxswain_keelson::proto::keelson::interfaces::common::CommandResult;
+use coxswain_keelson::proto::keelson::interfaces::vehicle_control::ControlAxis;
+use coxswain_keelson::rpc::{Caller, Code};
+use coxswain_keelson::{ControlAxisName, Error, StationClient, mapping};
 use coxswain_model::LocalFrame;
 use coxswain_sim::Simulator;
 use zenoh::Wait;
@@ -268,9 +272,15 @@ max_surge_n        = 150.0
 max_yaw_nm         = 60.0
 
 [[claimant]]
-name     = "teleop"
-id       = 7
-priority = 0
+name      = "teleop"
+id        = 7
+priority  = 0
+caller    = "roc/console"
+may_reset = true
+
+[helm]
+max_surge_n = 200.0
+max_yaw_nm  = 150.0
 
 [[claimant]]
 name     = "rc"
@@ -399,9 +409,15 @@ bus     = "gnss0183"
 license = "inner_loop"
 
 [[claimant]]
-name     = "teleop"
-id       = 7
-priority = 0
+name      = "teleop"
+id        = 7
+priority  = 0
+caller    = "roc/console"
+may_reset = true
+
+[helm]
+max_surge_n = 200.0
+max_yaw_nm  = 150.0
 
 [estimator]
 model   = "fossen_3dof"
@@ -807,25 +823,6 @@ fn wait_for(
     }
 }
 
-/// Retries an RPC while the reply is a transport timeout (query routing
-/// still settling, vessel still booting); a decoded verdict is returned as
-/// is. Same pattern as integration_zenoh.rs's own `rpc` helper.
-fn rpc(
-    what: &str,
-    call: impl Fn() -> Result<ConnReplyResult, coxswain_keelson::Error>,
-) -> ConnReplyResult {
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match call() {
-            Ok(result) => return result,
-            Err(e) => {
-                assert!(Instant::now() < deadline, "{what}: {e}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-}
-
 fn collect_for(rx: &Receiver<Status>, duration: Duration) -> Vec<Status> {
     let deadline = Instant::now() + duration;
     let mut out = Vec::new();
@@ -1211,46 +1208,24 @@ fn rc_authority_rig() {
     // RC has no arm switch of its own (D-025 sequences kill/disarm first,
     // conn-holding second; arming isn't part of the RC adapter today).
     let session = zenoh::open(client_config(&endpoint)).wait().unwrap();
-    let teleop = ClaimantClient::new(session, "keelson", "cx-desk-rig-01", ClaimantId(7));
-    assert_eq!(rpc("register", || teleop.register()), ConnReplyResult::Ok);
-    assert_eq!(
-        rpc("request_conn", || teleop.request_conn()),
-        ConnReplyResult::Ok
-    );
-    // The binary reserves the manifest's RC id (D-040): the bus cannot speak
-    // as RC.
-    let rc_session = zenoh::open(client_config(&endpoint)).wait().unwrap();
-    let fake_rc = ClaimantClient::new(rc_session, "keelson", "cx-desk-rig-01", ClaimantId(1));
-    assert_eq!(
-        rpc("request_conn as RC", || fake_rc.request_conn()),
-        ConnReplyResult::Reserved
-    );
-    // Teleop heartbeats (an Idle setpoint stream) until RC takes over, so
-    // the kill below meets a live holder that is not RC.
-    let heartbeat_stop = Arc::new(AtomicBool::new(false));
-    let heartbeat = {
-        let stop = heartbeat_stop.clone();
-        let session = zenoh::open(client_config(&endpoint)).wait().unwrap();
-        let client = ClaimantClient::new(session, "keelson", "cx-desk-rig-01", ClaimantId(7));
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let _ = client.publish_setpoint(&Setpoint::Idle);
-                std::thread::sleep(Duration::from_millis(200));
-            }
+    let teleop = station::station(session, "keelson", "cx-desk-rig-01");
+    station::own(&teleop);
+    // Nobody else gets in: a caller the manifest does not declare is refused.
+    let stranger = StationClient::new(
+        zenoh::open(client_config(&endpoint)).wait().unwrap(),
+        "keelson",
+        "cx-desk-rig-01",
+        Caller::parse("cx-desk-rig-01/coxswain/rc").unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        stranger.take_control(None),
+        Err(Error::Refused {
+            code: Code::PermissionDenied,
+            ..
         })
-    };
-    let arm_teleop = || {
-        let deadline = Instant::now() + BRING_UP;
-        loop {
-            match rpc("arm", || teleop.arm()) {
-                ConnReplyResult::Ok => break,
-                ConnReplyResult::RefusedEstimator | ConnReplyResult::RefusedPosition => {}
-                other => panic!("arm refused: {other:?}"),
-            }
-            assert!(Instant::now() < deadline, "teleop arm never succeeded");
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    };
+    ));
+    let arm_teleop = || station::arm(&teleop);
     arm_teleop();
     let armed = wait_for(&status_rx, BRING_UP, "armed under teleop", |s| {
         s.armed && s.conn == "held:7"
@@ -1268,7 +1243,7 @@ fn rc_authority_rig() {
         |s| !s.armed && s.failsafe.as_deref() == Some("Stop"),
     );
     assert_eq!(stopped.conn, "held:7", "a stop must not move the conn");
-    assert_eq!(rpc("arm", || teleop.arm()), ConnReplyResult::RefusedStop);
+    assert_eq!(station::try_arm(&teleop).0, CommandResult::Denied);
     rc.set(KILL_CHANNEL, SWITCH_LOW_US);
     let released = wait_for(&status_rx, Duration::from_secs(5), "stop released", |s| {
         s.failsafe.is_none()
@@ -1282,8 +1257,6 @@ fn rc_authority_rig() {
         "rc authority: kill stopped teleop's vessel and released at t={:.1}s",
         released.t_s
     );
-    heartbeat_stop.store(true, Ordering::Relaxed);
-    heartbeat.join().unwrap();
 
     // Takeover switch high: RC's manifest-declared priority (100) preempts
     // teleop (priority 0, unlisted) per D-025, and arming survives the
@@ -1471,22 +1444,9 @@ fn power_report_rig() {
     );
 
     let session = zenoh::open(client_config(&endpoint)).wait().unwrap();
-    let teleop = ClaimantClient::new(session, "keelson", "cx-desk-rig-01", ClaimantId(7));
-    assert_eq!(rpc("register", || teleop.register()), ConnReplyResult::Ok);
-    assert_eq!(
-        rpc("request_conn", || teleop.request_conn()),
-        ConnReplyResult::Ok
-    );
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match rpc("arm", || teleop.arm()) {
-            ConnReplyResult::Ok => break,
-            ConnReplyResult::RefusedEstimator | ConnReplyResult::RefusedPosition => {}
-            other => panic!("arm refused: {other:?}"),
-        }
-        assert!(Instant::now() < deadline, "teleop arm never succeeded");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let teleop = station::station(session, "keelson", "cx-desk-rig-01");
+    station::own(&teleop);
+    station::arm(&teleop);
     let armed = wait_for(&status_rx, BRING_UP, "armed at healthy voltage", |s| {
         s.armed && s.conn == "held:7"
     });
@@ -1504,7 +1464,7 @@ fn power_report_rig() {
     power.set(12.0);
     let refusal_deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if rpc("arm", || teleop.arm()) == ConnReplyResult::RefusedVoltage {
+        if station::try_arm(&teleop) == (CommandResult::Denied, "voltage low".into()) {
             break;
         }
         assert!(
@@ -1731,40 +1691,30 @@ fn rudderboat_direct_effort_rig() {
     );
 
     let session = zenoh::open(client_config(&endpoint)).wait().unwrap();
-    let teleop = ClaimantClient::new(
-        session,
-        "keelson",
-        "cx-desk-rig-rudderboat-01",
-        ClaimantId(7),
-    );
-    assert_eq!(rpc("register", || teleop.register()), ConnReplyResult::Ok);
-    assert_eq!(
-        rpc("request_conn", || teleop.request_conn()),
-        ConnReplyResult::Ok
-    );
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match rpc("arm", || teleop.arm()) {
-            ConnReplyResult::Ok => break,
-            ConnReplyResult::RefusedEstimator | ConnReplyResult::RefusedPosition => {}
-            other => panic!("arm refused: {other:?}"),
-        }
-        assert!(Instant::now() < deadline, "teleop arm never succeeded");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let teleop = station::station(session, "keelson", "cx-desk-rig-rudderboat-01");
+    station::own(&teleop);
+    station::arm(&teleop);
     let armed = wait_for(&status_rx, BRING_UP, "armed under teleop", |s| {
         s.armed && s.conn == "held:7"
     });
     println!("rudderboat direct effort: armed at t={:.1}s", armed.t_s);
 
+    let axis = |subject: &str| ControlAxis {
+        entity_id: "roc".into(),
+        subject: subject.into(),
+        source_id: "console".into(),
+        ..Default::default()
+    };
+    teleop
+        .set_mapping(mapping([
+            (ControlAxisName::Throttle, axis("joystick_y_pct")),
+            (ControlAxisName::Steering, axis("joystick_x_pct")),
+        ]))
+        .unwrap();
     let (esc_us, rudder_us) = drive_effort_until(
         &teleop,
         &cxout_rx,
-        ForceDemand {
-            surge_n: 100.0,
-            sway_n: 0.0,
-            yaw_nm: 5.0,
-        },
+        [50.0, 100.0 * 5.0 / 150.0],
         Duration::from_secs(5),
         |esc, rudder| esc > PWM_US_CENTER && rudder != PWM_US_CENTER,
     );
@@ -1781,36 +1731,30 @@ fn rudderboat_direct_effort_rig() {
     let (esc_us, rudder_us) = drive_effort_until(
         &teleop,
         &cxout_rx,
-        ForceDemand {
-            surge_n: 0.0,
-            sway_n: 0.0,
-            yaw_nm: 0.0,
-        },
+        [0.0, 0.0],
         Duration::from_secs(5),
         |esc, rudder| esc == PWM_US_CENTER && rudder == PWM_US_CENTER,
     );
     println!("rudderboat direct effort: zero demand centers both ({esc_us}, {rudder_us})");
 }
 
-/// Republishes `demand` as a teleop `DirectEffort` setpoint every 300 ms
-/// (safely under the manifest's 1000 ms claimant heartbeat, since the
-/// setpoint stream doubles as the heartbeat) while polling `$CXOUT` lines
-/// off `cxout_rx` until `pred` holds, bounded by `timeout`.
+/// Publishes `[throttle, steering]` in percent every 100 ms while polling
+/// `$CXOUT` lines off `cxout_rx` until `pred` holds, bounded by `timeout`.
 fn drive_effort_until(
-    teleop: &ClaimantClient,
+    teleop: &StationClient,
     cxout_rx: &Receiver<(u16, u16)>,
-    demand: ForceDemand,
+    percent: [f64; 2],
     timeout: Duration,
     pred: impl Fn(u16, u16) -> bool,
 ) -> (u16, u16) {
     let deadline = Instant::now() + timeout;
-    let republish_period = Duration::from_millis(300);
+    let republish_period = Duration::from_millis(100);
     let mut last_publish = Instant::now() - republish_period;
     loop {
         if last_publish.elapsed() >= republish_period {
-            teleop
-                .publish_setpoint(&Setpoint::DirectEffort(demand))
-                .unwrap();
+            for (subject, value) in ["joystick_y_pct", "joystick_x_pct"].iter().zip(percent) {
+                teleop.publish_percent(subject, value as f32).unwrap();
+            }
             last_publish = Instant::now();
         }
         if let Ok((us0, us1)) = cxout_rx.recv_timeout(Duration::from_millis(100))

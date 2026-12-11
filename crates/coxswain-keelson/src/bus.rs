@@ -584,8 +584,8 @@ impl KeelsonBusOutput {
 }
 
 /// The far side of a keelson bus: what a simulator, or a test, uses to feed
-/// sensors and receive setpoints, the way [`crate::ClaimantClient`] is the
-/// far side of the conn protocol. Publishes under `{subject}/{sensor name}`
+/// sensors and receive setpoints, the way [`crate::StationClient`] is the
+/// far side of the command interface. Publishes under `{subject}/{sensor name}`
 /// on the bus entity, the source id a simulator authoring its own vessel may
 /// use (Keelson 0.6 §2.1.2), and declares a producer token per sensor.
 pub struct KeelsonBusPeer {

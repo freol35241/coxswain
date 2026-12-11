@@ -1,11 +1,11 @@
 //! Keelson 0.6 §5 liveliness on one isolated session, no router: the vessel
-//! endpoint advertises its producer and every subject it can publish; a
-//! claimant advertises itself only once it publishes a setpoint.
+//! advertises its producer, every subject it can publish and every interface
+//! it serves; a station's token is how the vessel knows it is there.
 
 use std::time::Duration;
 
-use coxswain_contract::{ClaimantId, Setpoint};
-use coxswain_keelson::{ClaimantClient, CommandServer, TelemetryPublisher};
+use coxswain_keelson::rpc::Caller;
+use coxswain_keelson::{CommandServer, Presence, StationClient, TelemetryPublisher};
 use zenoh::Wait;
 
 const BASE_PATH: &str = "cox_test";
@@ -41,10 +41,10 @@ fn live_tokens(session: &zenoh::Session) -> Vec<String> {
 }
 
 #[test]
-fn vessel_and_claimant_advertise_per_keelson_0_6() {
+fn vessel_advertises_per_keelson_0_6() {
     let session = isolated_session();
     let _telemetry = TelemetryPublisher::new(&session, BASE_PATH, ENTITY).unwrap();
-    let _command = CommandServer::new(&session, BASE_PATH, ENTITY, &[]).unwrap();
+    let _command = CommandServer::new(&session, BASE_PATH, ENTITY).unwrap();
     let prefix = format!("{BASE_PATH}/@v0/{ENTITY}");
 
     let tokens = live_tokens(&session);
@@ -56,30 +56,112 @@ fn vessel_and_claimant_advertise_per_keelson_0_6() {
         let key = format!("{prefix}/pubsub/{subject}/coxswain");
         assert!(tokens.contains(&key), "missing {key} in {tokens:?}");
     }
-    // A claimant that only calls RPCs is a consumer: no token yet.
-    let claimant = ClaimantClient::new(session.clone(), BASE_PATH, ENTITY, ClaimantId(3));
-    assert!(
-        !live_tokens(&session)
-            .iter()
-            .any(|k| k.ends_with("claimant_3")),
-        "claimant advertised before publishing"
-    );
+    for interface in [
+        "emergency_stop",
+        "control_ownership",
+        "vehicle_control",
+        "vehicle_lifecycle",
+        "vehicle_navigation",
+    ] {
+        let key = format!("{prefix}/@rpc/{interface}/v1/*/coxswain");
+        let replies = session
+            .liveliness()
+            .get(&key)
+            .timeout(Duration::from_secs(2))
+            .wait()
+            .unwrap();
+        assert!(replies.recv().is_ok(), "missing {key}");
+    }
+}
 
-    claimant.publish_setpoint(&Setpoint::Idle).unwrap();
-    let tokens = live_tokens(&session);
-    assert!(
-        tokens.contains(&format!("{prefix}/*/claimant_3")),
-        "{tokens:?}"
-    );
-    assert!(
-        tokens.contains(&format!("{prefix}/pubsub/setpoint/claimant_3")),
-        "{tokens:?}"
-    );
-    // Publishing again declares nothing twice.
-    claimant.publish_setpoint(&Setpoint::Idle).unwrap();
-    let claimant_tokens = live_tokens(&session)
-        .into_iter()
-        .filter(|k| k.ends_with("claimant_3"))
-        .count();
-    assert_eq!(claimant_tokens, 2);
+/// A station is present under its own token, or one for a shorter producer,
+/// until its session goes.
+#[test]
+fn presence_follows_the_stations_token() {
+    let vessel = isolated_session();
+    let caller = |c: &str| Caller::parse(c).unwrap();
+    let (two, other) = (caller("roc/console/2"), caller("roc/other"));
+    let presence = Presence::watch(&vessel, BASE_PATH, &[two.clone(), other.clone()]).unwrap();
+    let wait = |live: bool, who: &Caller| {
+        for _ in 0..100 {
+            if presence.is_live(who) == live {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{} never {live}", who.as_str());
+    };
+    assert!(!presence.is_live(&two));
+    for producer in ["roc/console/2", "roc/console"] {
+        let client =
+            StationClient::new(vessel.clone(), BASE_PATH, ENTITY, caller(producer)).unwrap();
+        wait(true, &two);
+        assert!(!presence.is_live(&other));
+        drop(client);
+        wait(false, &two);
+    }
+    // One already there when the vessel starts watching.
+    let _client = StationClient::new(vessel.clone(), BASE_PATH, ENTITY, two.clone()).unwrap();
+    let late = Presence::watch(&vessel, BASE_PATH, std::slice::from_ref(&two)).unwrap();
+    for _ in 0..100 {
+        if late.is_live(&two) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("history not seen");
+}
+
+/// Stations are other processes: two with one token are present until both
+/// have gone, and one that comes back is present again.
+#[test]
+fn presence_across_sessions() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("[\"tcp/127.0.0.1:{port}\"]");
+    let open = |key: &str| {
+        let mut config = zenoh::Config::default();
+        for off in ["scouting/multicast/enabled", "scouting/gossip/enabled"] {
+            config.insert_json5(off, "false").unwrap();
+        }
+        // Nothing but the link named here: a peer otherwise listens on a port
+        // of its own.
+        config.insert_json5("listen/endpoints", "[]").unwrap();
+        config.insert_json5(key, &endpoint).unwrap();
+        zenoh::open(config).wait().unwrap()
+    };
+    let vessel = open("listen/endpoints");
+    let caller = Caller::parse("roc/console").unwrap();
+    let presence = Presence::watch(&vessel, BASE_PATH, std::slice::from_ref(&caller)).unwrap();
+    let wait = |live: bool| {
+        for _ in 0..200 {
+            if presence.is_live(&caller) == live {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("never {live}");
+    };
+    let station = || {
+        let session = open("connect/endpoints");
+        let client =
+            StationClient::new(session.clone(), BASE_PATH, ENTITY, caller.clone()).unwrap();
+        (session, client)
+    };
+    assert!(!presence.is_live(&caller));
+    let first = station();
+    wait(true);
+    let second = station();
+    // Long enough for the second token to have arrived.
+    std::thread::sleep(Duration::from_millis(500));
+    first.0.close().wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(presence.is_live(&caller), "one of two left");
+    second.0.close().wait().unwrap();
+    wait(false);
+    let _third = station();
+    wait(true);
 }

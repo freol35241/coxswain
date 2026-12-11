@@ -451,3 +451,21 @@ fn rejects_effectors_and_actuator_nodes_together() {
     );
     assert_eq!(expect_invalid(&src), ValidateError::ActuationDoublyDeclared);
 }
+
+/// The RC claimant is on the conn node: nobody speaks for it from the bus.
+#[test]
+fn the_rc_claimant_cannot_have_a_caller() {
+    let anchor = "name     = \"rc\"";
+    let src = include_str!("rudderboat.toml");
+    assert!(src.contains(anchor));
+    let src = src.replace(
+        anchor,
+        &format!("{anchor}\ncaller = \"a/b\"\nmay_reset = true"),
+    );
+    assert!(matches!(
+        coxswain_manifest::compile(&src),
+        Err(coxswain_manifest::CompileError::Invalid(
+            coxswain_manifest::ValidateError::Claimant { id: 1, .. }
+        ))
+    ));
+}

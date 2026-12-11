@@ -31,6 +31,15 @@ impl Axes {
     };
 }
 
+/// What is arriving on an axis.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// No stream connected.
+    None,
+    Live,
+    Stale,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HelmError {
     NotHolder,
@@ -123,6 +132,19 @@ impl Streams {
                 sample: Some((value, now)),
             };
             self.order = None;
+        }
+    }
+
+    /// A stream not heard yet is live until it has had its chance.
+    pub(crate) fn input(&self, axis: Axis, stale_after: Duration, now: Timestamp) -> Input {
+        let stream = match axis {
+            Axis::Surge => self.surge,
+            Axis::Yaw => self.yaw,
+        };
+        match stream {
+            None => Input::None,
+            Some(s) if now.saturating_duration_since(s.heard) <= stale_after => Input::Live,
+            Some(_) => Input::Stale,
         }
     }
 

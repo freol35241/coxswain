@@ -7,5 +7,5 @@ e285d1ef081a6039a43ea841ad768b51bfc97f4e, the head of keelson #489: dev after
 back to a release once one has them. subjects.yaml and interfaces.yaml are
 Keelson's registries, read by the conformance tests.
 
-coxswain_conn.proto is coxswain-specific: the conn claim and grant protocol,
-replaced by Keelson's control ownership (D-041).
+coxswain_conn.proto is coxswain-specific telemetry: conn state and events, and
+the manifest's identity.
