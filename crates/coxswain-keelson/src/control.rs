@@ -17,20 +17,22 @@ use crate::convert::open;
 use crate::emergency_stop::EmergencyCall;
 use crate::error::{Error, or_abort};
 use crate::keys::{self, COXSWAIN};
-use crate::proto::keelson::TimestampedFloat;
 use crate::proto::keelson::interfaces::control_ownership::{
     AllowTakeover, CancelRequest, DeclineRequest, ReleaseControl, RequestControl, TakeControl,
 };
 use crate::proto::keelson::interfaces::vehicle_control::{ControlAxis, ControlAxisMapping};
 use crate::proto::keelson::interfaces::vehicle_lifecycle::ArmRequest;
+use crate::proto::keelson::interfaces::vehicle_mission::SetCurrentWaypointRequest;
 use crate::proto::keelson::interfaces::vehicle_navigation::{
     NavigationTarget, SetCruiseSpeedRequest, SetSteeringOrderRequest,
 };
+use crate::proto::keelson::{Mission, TimestampedFloat};
 use crate::rpc::{self, Call, Caller, Code};
 
 pub(crate) const CONTROL_OWNERSHIP: &str = "control_ownership/v1";
 pub(crate) const VEHICLE_CONTROL: &str = "vehicle_control/v1";
 pub(crate) const VEHICLE_LIFECYCLE: &str = "vehicle_lifecycle/v1";
+pub(crate) const VEHICLE_MISSION: &str = "vehicle_mission/v1";
 pub(crate) const VEHICLE_NAVIGATION: &str = "vehicle_navigation/v1";
 
 /// The one control group: owning it is holding the conn.
@@ -80,6 +82,10 @@ pub enum Request {
     Target(NavigationTarget),
     CruiseSpeed(SetCruiseSpeedRequest),
     Steering(SetSteeringOrderRequest),
+    UploadMission(Mission),
+    DownloadMission,
+    ClearMission,
+    SetCurrentWaypoint(u32),
 }
 
 /// A decoded call, to be answered through `call`.
@@ -145,21 +151,44 @@ const NAVIGATION_PROCEDURES: [Procedure; 3] = [
     ),
 ];
 
+const MISSION_PROCEDURES: [Procedure; 4] = [
+    (
+        "upload_mission",
+        Route::Command(|c| c.request().map(Request::UploadMission)),
+    ),
+    (
+        "download_mission",
+        Route::Command(|_| Ok(Request::DownloadMission)),
+    ),
+    (
+        "clear_mission",
+        Route::Command(|_| Ok(Request::ClearMission)),
+    ),
+    (
+        "set_current_waypoint",
+        Route::Command(|c| {
+            c.request()
+                .map(|r: SetCurrentWaypointRequest| Request::SetCurrentWaypoint(r.seq))
+        }),
+    ),
+];
+
 fn own<M: Message + Default>(call: &Call, wrap: fn(M) -> Ownership) -> Result<Request, Error> {
     Ok(Request::Ownership(wrap(call.request()?)))
 }
 
-/// Serves the four interfaces, sending each well-formed call to `events`.
+/// Serves the interfaces, sending each well-formed call to `events`.
 pub(crate) fn serve(
     session: &zenoh::Session,
     base_path: &str,
     entity_id: &str,
     events: &Sender<Event>,
 ) -> Result<Vec<rpc::Interface>, Error> {
-    let interfaces: [(&str, &[Procedure]); 4] = [
+    let interfaces: [(&str, &[Procedure]); 5] = [
         (CONTROL_OWNERSHIP, &OWNERSHIP_PROCEDURES),
         (VEHICLE_CONTROL, &CONTROL_PROCEDURES),
         (VEHICLE_LIFECYCLE, &LIFECYCLE_PROCEDURES),
+        (VEHICLE_MISSION, &MISSION_PROCEDURES),
         (VEHICLE_NAVIGATION, &NAVIGATION_PROCEDURES),
     ];
     interfaces
@@ -476,6 +505,11 @@ mod tests {
                 VEHICLE_LIFECYCLE,
                 include_str!("../protos/interfaces/VehicleLifecycle.proto"),
                 names(&LIFECYCLE_PROCEDURES),
+            ),
+            (
+                VEHICLE_MISSION,
+                include_str!("../protos/interfaces/VehicleMission.proto"),
+                names(&MISSION_PROCEDURES),
             ),
             (
                 VEHICLE_NAVIGATION,

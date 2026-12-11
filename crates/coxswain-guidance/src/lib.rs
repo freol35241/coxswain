@@ -8,16 +8,16 @@
 //! without gets drift-and-reapproach instead, since chasing a point hold it
 //! cannot deliver just wastes the analysis. Pure except for path progress:
 //! the current segment index, the station-keeping hold heading, and the
-//! drift/approach regime persist across ticks, and a changed setpoint resets
-//! all three.
+//! drift/approach regime persist across ticks. A changed setpoint resets the
+//! last two; only a different path resets the segment.
 
 #![no_std]
 
 use core::f64::consts::PI;
 
 use coxswain_contract::{
-    ActuationCapability, ForceDemand, GeoPoint, GuidanceReference, ModelParams, Setpoint,
-    Timestamp, VesselConfig, VesselState,
+    ActuationCapability, BoundedList, ForceDemand, GeoPoint, GuidanceReference, ModelParams,
+    Setpoint, Timestamp, VesselConfig, VesselState,
 };
 use coxswain_model::LocalFrame;
 
@@ -116,6 +116,9 @@ pub struct Guidance {
     last: Option<Setpoint>,
     /// FollowPath progress: the active segment runs path[seg] -> path[seg+1].
     seg: usize,
+    /// The path `seg` is progress on. Kept through other setpoints, so that a
+    /// failsafe or a change of speed does not restart it.
+    path: Option<BoundedList<GeoPoint, 16>>,
     /// Station-keeping near zone: heading captured on zone entry and held.
     hold_heading: Option<f64>,
     /// When guidance last ran, so a turn order can continue from the
@@ -175,6 +178,7 @@ impl Guidance {
             capability,
             last: None,
             seg: 0,
+            path: None,
             hold_heading: None,
             last_tick: None,
             max_turn_lead_rad: saturating_error.min(MAX_TURN_LEAD_RAD),
@@ -190,12 +194,21 @@ impl Guidance {
         self.reference
     }
 
+    /// The leg of the path followed in the last tick, from `path[leg]` to the
+    /// next point; at the final point, the last index. `None` if the last tick
+    /// followed no path.
+    pub fn leg(&self) -> Option<usize> {
+        match self.last {
+            Some(Setpoint::FollowPath { .. }) => Some(self.seg),
+            _ => None,
+        }
+    }
+
     /// One control tick: the effective setpoint plus the current state
     /// estimate, out comes the force demand. Pure except for path progress.
     pub fn tick(&mut self, setpoint: &Setpoint, state: &VesselState) -> ForceDemand {
         if self.last != Some(*setpoint) {
             self.last = Some(*setpoint);
-            self.seg = 0;
             self.hold_heading = None;
             self.drifting = false;
         }
@@ -243,6 +256,10 @@ impl Guidance {
             }
             Setpoint::StationKeep { position } => self.station_keep(*position, state),
             Setpoint::FollowPath { path, speed_mps } => {
+                if self.path != Some(*path) {
+                    self.path = Some(*path);
+                    self.seg = 0;
+                }
                 self.follow_path(path.as_slice(), *speed_mps, state)
             }
             // Manual helm: no control law, the demanded tau goes straight to
@@ -873,5 +890,33 @@ mod tests {
         // Above the floor's crossover, the ordinary clamp law dominates.
         assert!(approach_speed_ref(5.0) > STEERAGE_MPS);
         assert!(approach_speed_ref(5.0) <= APPROACH_MAX_MPS);
+    }
+
+    /// A failsafe's hold, a pause or another speed is no new path.
+    #[test]
+    fn path_progress_survives_interruption() {
+        let frame = LocalFrame::new(origin());
+        let point = |n, e| frame.to_geo(n, e);
+        let path = [point(0.0, 0.0), point(100.0, 0.0), point(100.0, 100.0)];
+        let follow = |speed_mps| Setpoint::FollowPath {
+            path: BoundedList::from_slice(&path).unwrap(),
+            speed_mps,
+        };
+        let mut g = Guidance::new(&config(), ActuationCapability::FULL);
+        assert_eq!(g.leg(), None);
+        g.tick(&follow(1.0), &state_at_distance(0.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(0));
+        g.tick(&follow(1.0), &state_at_distance(99.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(1));
+        g.tick(&Setpoint::Idle, &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), None);
+        g.tick(&follow(2.0), &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(1));
+        let other = Setpoint::FollowPath {
+            path: BoundedList::from_slice(&path[..2]).unwrap(),
+            speed_mps: 1.0,
+        };
+        g.tick(&other, &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(0));
     }
 }

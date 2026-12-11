@@ -36,7 +36,7 @@ pub struct CommandServer {
 
 impl CommandServer {
     /// Serves `emergency_stop/v1`, `control_ownership/v1`,
-    /// `vehicle_control/v1`, `vehicle_lifecycle/v1` and
+    /// `vehicle_control/v1`, `vehicle_lifecycle/v1`, `vehicle_mission/v1` and
     /// `vehicle_navigation/v1`, each with its token, then declares the
     /// source-level token for the `coxswain` producer, last, so presence
     /// implies the server can already receive (Keelson 0.6 §5). The telemetry

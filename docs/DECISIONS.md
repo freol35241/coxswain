@@ -823,9 +823,9 @@ failsafe or geofence station-keep publishes its own references. Idle,
 DirectEffort, the drift regime, and the near zone's speed have no reference and
 publish nothing on that subject. The subject liveliness tokens stay up
 throughout (Keelson 0.6 §5.2). No yaw-rate setpoint: the heading PD has no
-explicit rate reference. Both subjects are registered on Keelson dev but not
-at the pinned 0.6.0-pre.19, so they are coxswain-specific until the pin moves,
-like `thrust_newton_setpoint` (D-034).
+explicit rate reference. Both subjects were registered on Keelson dev but not
+at the then pinned 0.6.0-pre.19; 0.6.0-pre.20 registers them, as it does
+`thrust_newton_setpoint` (D-034).
 
 ## D-037: A stop is a supervisor input, not a claimant verb; recovery is a declared claimant
 
@@ -987,8 +987,8 @@ per second like the rest of that message. Keelson's unit for rate of turn
 is degrees per second; the adapter converts when Keelson's setpoint carries
 one. Telemetry follows D-036: the advancing heading reference is published
 as the heading setpoint, and the rate as `yaw_rate_degps_setpoint` under
-`coxswain/guidance`. That subject is not registered at the pinned
-0.6.0-pre.19, so it is coxswain-specific until it is.
+`coxswain/guidance`. That subject was not registered at the then pinned
+0.6.0-pre.19; 0.6.0-pre.20 registers it.
 
 ## D-040: The RC claimant is not claimable from the bus; a grant starts without a setpoint
 
@@ -1027,6 +1027,8 @@ D-037, D-038 and D-040 where said below.
 **Pin.** D-035 waits for Keelson to merge a conn interface. This one is built
 before that, against #489 at `e285d1e`, on the branch `keelson-control`. The
 branch merges to `main` once a Keelson pre-release has the interfaces.
+0.6.0-pre.20 has them, with the protos and interface registry unchanged from
+`e285d1e`, and is the pin.
 
 **One way in.** Coxswain is the executor `coxswain`, with one control group,
 `motion`. Owning `motion` is holding the conn, and the supervisor decides who
@@ -1166,8 +1168,16 @@ RC belongs with RC arming (TASKS).
   order. The speed is part of an order and ends when one would; a heading
   without one is held at rest. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
-- `vehicle_mission/v1`, as `FollowPath`. What starts an uploaded mission is
-  decided with that change.
+- `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
+  `set_current_waypoint` starts it, or resumes it, at that item. It never
+  starts by itself. Up to 15 waypoints, after at most one speed: the first leg
+  starts where the vessel is. Any other step, hold time, radius or altitude is
+  refused by name. A stored route survives a change of owner, not a restart,
+  and uploading leaves a running one alone. `current_mission_item` is
+  published while one runs.
+
+  Rejected: starting on `set_mode("AUTO")`, as ArduPilot does, since Coxswain
+  has no modes; and on upload, since an armed vessel would drive off.
 
 `TurnRateSpeed` (D-039) loses its way in from the bus: Keelson's turn rate is
 a way onto a heading, not an open-ended turn. Serving it needs guidance to
