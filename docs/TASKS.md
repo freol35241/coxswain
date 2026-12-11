@@ -243,8 +243,9 @@ this before freezing far-end firmware.
             `vehicle_control/v1`, `vehicle_navigation/v1`; schema 11; the old
             conn RPCs and `pubsub/setpoint/*` removed.
       - [x] `vehicle_mission/v1`.
-      - [ ] Pin to a Keelson pre-release that has the interfaces, then merge
-            to `main`.
+      - [x] Pin to a Keelson pre-release that has the interfaces
+            (0.6.0-pre.20).
+      - [ ] Merge to `main`.
 - [ ] Heading loop: the example vessel weaves above about 1.9 m/s in
       simulation (diary 2026-12-11). Settle it before any vessel is tuned
       for more.
