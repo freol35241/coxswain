@@ -6,7 +6,8 @@ host-side to a signed, CRC-protected binary blob (postcard), and written to an A
 region on the conn node during commissioning. The firmware treats it as pure data.
 
 Doc revision is v0.12. The wire-facing `manifest.schema_version` bumps 10 -> 11
-for `[supervisor] stream_stale_ms` (D-041). Version 10 added
+for `[[claimant]] caller` and `may_reset`, `[helm]`, and
+`[supervisor] stream_stale_ms` (D-041). Version 10 added
 `[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
 declared stop source with a required `stop_on_silence` and moved the RC
 claimant to an optional `[rc.claimant]` (D-037). All three change the compiled
@@ -236,20 +237,31 @@ heartbeat_timeout_ms = 500
 
 # ------------------------------------------------------------
 # Claimants: conn preemption priority, higher wins (D-025).
-# id is the runtime ClaimantId a claimant registers with, not
-# compiler-assigned. A claimant absent from this table defaults to
-# priority 0.
+# id is the runtime ClaimantId, not compiler-assigned.
+#
+# A claimant with a caller commands over Keelson (D-041). The caller is
+# the station's own Keelson identity, {entity_id}/{source_id}, exactly.
+# may_reset lets it clear an emergency stop; if any claimant has a
+# caller, at least one must have may_reset.
 # ------------------------------------------------------------
 
 [[claimant]]
 name     = "autonomy"
 id       = 0
 priority = 0
+# caller    = "example-vessel-01/nav"
+# may_reset = true
 
 [[claimant]]
 name     = "rc"
 id       = 1
 priority = 100        # the hand controller outranks autonomy on request
+
+# What a full deflection of a stream demands (D-041). Optional: without
+# it the vessel takes no streams from the bus.
+# [helm]
+# max_surge_n = 150.0
+# max_yaw_nm  = 60.0
 
 # ------------------------------------------------------------
 # Estimator: which model, which promoted sensors, in what config
@@ -441,6 +453,11 @@ max_yaw_nm         = 60.0
   bus `node_id`, and Cyphal effector nodes together (D-029); Cyphal node ids and
   subject ids are within the wire ranges (`node_id` <= 127, `subject` <= 8191)
 - No duplicate claimant ids in `[[claimant]]` (D-025)
+- A `[[claimant]] caller` is at least two chunks of lowercase letters, digits,
+  `_`, `-` and `.`, unique, at most 32 bytes, not under the vessel's own
+  `{vessel_id}/coxswain`, and not the RC claimant's; `may_reset` needs one, and
+  with any caller at least one must have it (D-041)
+- `[helm]` maxima are finite and strictly positive
 - `supervisor.stream_stale_ms` is at least 200 and at most `claimant_heartbeat_ms` (D-041)
 - Effectors and `[[actuator_node]]` are not both present: they are mutually
   exclusive actuation declarations (D-029)
@@ -520,9 +537,7 @@ inline (D-018).
 **Settled since v0.2:** conn preemption is manifest-declared priority, one integer
 per claimant, higher wins; a claimant absent from `[[claimant]]` defaults to
 priority 0 (D-025). Unlike sensors, buses, and actuator nodes, a claimant's `id`
-is authored directly rather than compiler-assigned: it is the runtime `ClaimantId`
-the claimant registers with, so the manifest and the running claimant must agree
-on it out of band.
+is authored directly rather than compiler-assigned: it is the runtime `ClaimantId`.
 
 **Settled since v0.3:** the `[[effector]]` table (D-026, D-027). Per-effector kind
 (`fixed_thruster`, `rudder`; `azimuth` and `sail` schema-visible but rejected until

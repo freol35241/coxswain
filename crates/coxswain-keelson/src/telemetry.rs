@@ -74,7 +74,7 @@ fn failsafe_detail(f: pb::Failsafe) -> &'static str {
 /// Keelson 0.6 §5.2: a static-capability source declares a subject token for
 /// each at session open, whether or not this vessel will ever produce it.
 /// tests/conformance.rs checks it against what the `put` calls below reach.
-const PUBLISHED_SUBJECTS: [&str; 19] = [
+const PUBLISHED_SUBJECTS: [&str; 21] = [
     subject::LOCATION_FIX,
     subject::HEADING_TRUE_NORTH_DEG,
     subject::YAW_RATE_DEGPS,
@@ -87,6 +87,8 @@ const PUBLISHED_SUBJECTS: [&str; 19] = [
     subject::APPARENT_WIND_ANGLE_DEG,
     subject::DEPTH_BELOW_TRANSDUCER_M,
     subject::EMERGENCY_STOP_STATE,
+    subject::CONTROL_OWNERSHIP,
+    subject::CONTROL_OWNERSHIP_EVENT,
     subject::ENTITY_HEALTH,
     subject::CONN_STATE,
     subject::CONN_EVENT,
@@ -651,6 +653,31 @@ impl TelemetryPublisher {
     }
 
     /// Coxswain-specific `conn_state` subject.
+    /// Who controls `state.group` (D-041). On change and at 1 Hz.
+    pub fn publish_control_ownership(
+        &self,
+        t_wall: SystemTime,
+        state: &keelson::ControlOwnershipState,
+    ) -> Result<(), Error> {
+        self.put(
+            subject::CONTROL_OWNERSHIP,
+            &keys::device_source_id(&state.group),
+            seal(t_wall, state),
+        )
+    }
+
+    pub fn publish_control_ownership_event(
+        &self,
+        t_wall: SystemTime,
+        event: &keelson::ControlOwnershipEvent,
+    ) -> Result<(), Error> {
+        self.put(
+            subject::CONTROL_OWNERSHIP_EVENT,
+            COXSWAIN,
+            seal(t_wall, event),
+        )
+    }
+
     pub fn publish_conn_state(
         &self,
         t_wall: SystemTime,

@@ -19,11 +19,12 @@ use coxswain_guidance::Guidance;
 use coxswain_supervisor::Supervisor;
 
 mod conn_watch;
+pub mod control;
 
 pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use coxswain_estimator::Rejection;
 pub use coxswain_supervisor::{
-    ArmError, Axes, Axis, ClaimError, Directive, FailsafeCause, HelmError,
+    ArmError, Axes, Axis, ClaimError, Directive, FailsafeCause, HelmError, Input,
 };
 
 /// One tick's outputs: the command sent to the actuator path plus the state,
@@ -113,6 +114,17 @@ impl Core {
         self.supervisor.heartbeat(id, now)
     }
 
+    /// The holder gives the conn to `to` by consent (D-041).
+    pub fn hand_over(
+        &mut self,
+        id: ClaimantId,
+        to: ClaimantId,
+        axes: Axes,
+        now: Timestamp,
+    ) -> Result<(), ClaimError> {
+        self.supervisor.hand_over(id, to, axes, now)
+    }
+
     /// Frees the claimant's registry slot (D-038).
     pub fn unregister(&mut self, id: ClaimantId) -> Result<(), ClaimError> {
         self.supervisor.unregister(id)
@@ -147,6 +159,22 @@ impl Core {
     /// Connects the holder's streams, or with `Axes::NONE` disconnects them.
     pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
         self.supervisor.connect(id, axes, now)
+    }
+
+    pub fn standing_order(&self) -> Option<Setpoint> {
+        self.supervisor.standing_order()
+    }
+
+    pub fn orders_ended(&self) -> u32 {
+        self.supervisor.orders_ended()
+    }
+
+    pub fn input(&self, axis: Axis, now: Timestamp) -> Input {
+        self.supervisor.input(axis, now)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.supervisor.stopped()
     }
 
     pub fn connected(&self, id: ClaimantId) -> bool {

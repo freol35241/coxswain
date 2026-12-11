@@ -2145,3 +2145,37 @@ fn a_non_finite_sample_is_no_sample() {
     }
     assert_eq!(quiet_tick(&mut sup, 1200).conn, ConnState::Unheld);
 }
+
+/// What goes with an order without being one, such as a cruise speed, is told
+/// when to go.
+#[test]
+fn orders_ended_counts_every_ending() {
+    let mut sup = cruising();
+    let mut seen = sup.orders_ended();
+    let mut ended = |sup: &Supervisor| {
+        let before = std::mem::replace(&mut seen, sup.orders_ended());
+        before != sup.orders_ended()
+    };
+    // A new order, a tick and a transfer under way leave it alone.
+    sup.order(AUTONOMY, cruise()).unwrap();
+    quiet_tick(&mut sup, 1);
+    sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
+    assert!(!ended(&sup));
+    assert_eq!(sup.standing_order(), Some(cruise()));
+
+    sup.connect(OTHER, Axes::ALL, ts(1)).unwrap();
+    assert!(ended(&sup), "streams");
+    assert_eq!(sup.standing_order(), None);
+    sup.connect(OTHER, Axes::NONE, ts(1)).unwrap();
+    ended(&sup);
+    // The new holder must not steer by what the old one had set up.
+    sup.hand_over(OTHER, AUTONOMY, Axes::NONE, ts(1)).unwrap();
+    assert!(ended(&sup), "a transfer with no order in force");
+    sup.disarm(AUTONOMY).unwrap();
+    assert!(ended(&sup), "disarm");
+    sup.stop_report(StopSource::Rc, true, ts(1));
+    assert!(ended(&sup), "stop");
+    sup.stop_report(StopSource::Rc, false, ts(1));
+    sup.release_conn(AUTONOMY).unwrap();
+    assert!(ended(&sup), "release");
+}

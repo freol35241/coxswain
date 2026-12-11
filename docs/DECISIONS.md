@@ -1040,10 +1040,14 @@ it; until then the network is trusted, D-034). The manifest declares each one:
 - `[[claimant]] caller`, the exact `{entity_id}/{source_id}`. Keelson also
   ranks whole entities; Coxswain does not, because a `ClaimantId` is one
   station. An undeclared caller is refused, where today an unlisted claimant
-  gets priority 0.
+  gets priority 0. Nor
+  may a caller be the vessel's own `{vessel_id}/coxswain`: its token is always
+  there, so such a claimant would never be lost.
 - `[[claimant]] may_reset`, who may clear a stop. A manifest that declares a
   caller must give it to at least one. With no caller declared anyone may
   reset, which is Keelson's rule.
+- `[helm] max_surge_n` and `max_yaw_nm`, what a full deflection of a stream
+  demands. Without it the vessel takes no streams from the bus.
 - `[supervisor] stream_stale_ms`, when a connected stream counts as stale. At
   most `claimant_heartbeat_ms`, or the owner would be lost first, and at least
   200, two control ticks.
@@ -1104,8 +1108,9 @@ the process. It comes back disarmed, and no longer stopped. Accepted on a
 trusted network (D-034) until zenoh fixes it.
 
 Keelson's section 5 forbids a token to a client that only calls RPCs, so a
-station that publishes nothing cannot own `motion` here. Asked for upstream:
-let a client that may own a control group declare one.
+station that publishes nothing cannot own `motion` here with orders alone.
+Keelson as merged leaves such an owner undetected instead ("a token never
+seen proves nothing"); that gap is not one for Coxswain to accept.
 
 **Orders and streams.** A setpoint is now one of two things:
 
@@ -1152,7 +1157,8 @@ RC belongs with RC arming (TASKS).
   `request_id` Coxswain makes up, since the call has none; `set_mode` is `UNSUPPORTED`.
 - `vehicle_control/v1`: axes `steering` and `throttle`, as `DirectEffort`.
 - `vehicle_navigation/v1`: position target, cruise speed over ground, heading
-  order. A course over ground, a speed through water, a turn rate or radius
+  order. The speed is part of an order and ends when one would; a heading
+  without one is held at rest. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
 - `vehicle_mission/v1`, as `FollowPath`. What starts an uploaded mission is
   decided with that change.
@@ -1171,11 +1177,6 @@ removed; missions.
 - Fusion priority list vs explicit per-sensor noise parameters in the manifest
   (deferred to the estimator per D-022)
 - Dual-antenna GNSS heading (sensor pairing concept in the schema)
-- Conn RPC keys predate Keelson 0.6's `@rpc/{interface}/{version}/...` shape.
-  They stay until Keelson standardizes a conn interface; the adapter then
-  serves that interface's keys (D-035). Until then no RPC interface
-  liveliness token is declared, since that key is defined by interface and
-  version.
 - Closing the speed loop on SOG rather than surge over ground, for reasons
   beyond telemetry (D-036): whether it serves path and transit speed tracking
   better, how it behaves near zero speed and in station keeping, where SOG's

@@ -4,12 +4,7 @@
 //! with `source_id` = `{producer}/.../{identity}` (§2.1.1), and liveliness
 //! tokens per producer and per subject (§5).
 //!
-//! Keelson's interfaces use [`interface_rpc_key`], with a liveliness token per
-//! interface (§3.5). Coxswain's own conn RPCs use [`rpc_key`], which predates
-//! that shape and has no token; they go when control ownership replaces them
-//! (D-041).
-
-use coxswain_contract::ClaimantId;
+//! Interfaces use [`interface_rpc_key`], with a liveliness token each (§3.5).
 
 /// Producer id for everything the vessel side publishes and serves. Vessel-
 /// level streams (health, conn state, manifest) use it alone; per-device
@@ -82,9 +77,10 @@ pub mod subject {
     pub const EMERGENCY_STOP_STATE: &str = "emergency_stop_state";
     /// keelson.EntityHealth.
     pub const ENTITY_HEALTH: &str = "entity_health";
-    /// coxswain.SetpointMsg. Coxswain-specific; the stream doubles as the
-    /// claimant heartbeat.
-    pub const SETPOINT: &str = "setpoint";
+    /// keelson.ControlOwnershipState, per control group (D-041).
+    pub const CONTROL_OWNERSHIP: &str = "control_ownership";
+    /// keelson.ControlOwnershipEvent (D-041).
+    pub const CONTROL_OWNERSHIP_EVENT: &str = "control_ownership_event";
     /// coxswain.ConnStateMsg. Coxswain-specific.
     pub const CONN_STATE: &str = "conn_state";
     /// coxswain.ManifestInfo. Coxswain-specific.
@@ -96,10 +92,6 @@ pub mod subject {
 
 pub fn pubsub_key(base_path: &str, entity_id: &str, subject: &str, source_id: &str) -> String {
     format!("{base_path}/@v0/{entity_id}/pubsub/{subject}/{source_id}")
-}
-
-pub fn rpc_key(base_path: &str, entity_id: &str, procedure: &str, responder_id: &str) -> String {
-    format!("{base_path}/@v0/{entity_id}/@rpc/{procedure}/{responder_id}")
 }
 
 /// Key of one procedure of a Keelson interface (§3.1). `interface` carries its
@@ -141,21 +133,6 @@ pub fn source_token_key(base_path: &str, entity_id: &str, producer: &str) -> Str
     format!("{base_path}/@v0/{entity_id}/*/{producer}")
 }
 
-/// Source id a claimant publishes setpoints under. The key chunk is the only
-/// carrier of claimant identity on the setpoint stream; the RPCs carry it in
-/// the payload instead.
-pub fn claimant_source_id(id: ClaimantId) -> String {
-    format!("claimant_{}", id.0)
-}
-
-pub(crate) fn parse_claimant_source_id(source_id: &str) -> Option<ClaimantId> {
-    source_id
-        .strip_prefix("claimant_")?
-        .parse::<u16>()
-        .ok()
-        .map(ClaimantId)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,14 +142,6 @@ mod tests {
         assert_eq!(
             pubsub_key("example", "vessel", "location_fix", "coxswain"),
             "example/@v0/vessel/pubsub/location_fix/coxswain"
-        );
-    }
-
-    #[test]
-    fn rpc_key_exact() {
-        assert_eq!(
-            rpc_key("example", "vessel", "conn_request", "coxswain"),
-            "example/@v0/vessel/@rpc/conn_request/coxswain"
         );
     }
 
@@ -249,7 +218,14 @@ mod tests {
         (subject::HEADING_TRUE_NORTH_DEG_SETPOINT, Some(FLOAT)),
         (subject::SPEED_OVER_GROUND_KNOTS_SETPOINT, Some(FLOAT)),
         (subject::YAW_RATE_DEGPS_SETPOINT, Some(FLOAT)),
-        (subject::SETPOINT, None),
+        (
+            subject::CONTROL_OWNERSHIP,
+            Some("keelson.ControlOwnershipState"),
+        ),
+        (
+            subject::CONTROL_OWNERSHIP_EVENT,
+            Some("keelson.ControlOwnershipEvent"),
+        ),
         (subject::CONN_STATE, None),
         (subject::MANIFEST, None),
         (subject::CONN_EVENT, None),
@@ -304,14 +280,5 @@ mod tests {
                 "subject {value} is not classified in CLASSIFIED"
             );
         }
-    }
-
-    #[test]
-    fn claimant_source_id_roundtrip() {
-        let id = ClaimantId(42);
-        assert_eq!(claimant_source_id(id), "claimant_42");
-        assert_eq!(parse_claimant_source_id("claimant_42"), Some(id));
-        assert_eq!(parse_claimant_source_id("gnss_0"), None);
-        assert_eq!(parse_claimant_source_id("claimant_70000"), None);
     }
 }

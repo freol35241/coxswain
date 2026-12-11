@@ -43,6 +43,10 @@ impl Caller {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn entity_and_source(&self) -> (&str, &str) {
+        self.0.split_once('/').expect("parse requires two chunks")
+    }
 }
 
 /// The attachment naming the calling process, and the person at it if any.

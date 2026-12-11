@@ -30,6 +30,7 @@ pub struct ManifestToml {
     /// The vessel's RC hand controller (D-025), optional and at most one:
     /// a single `[rc]` table, not an array-of-tables.
     pub rc: Option<RcToml>,
+    pub helm: Option<HelmToml>,
 }
 
 #[derive(Deserialize)]
@@ -376,6 +377,20 @@ pub struct ClaimantToml {
     pub name: String,
     pub id: u16,
     pub priority: u8,
+    /// The station's Keelson identity, `{entity_id}/{source_id}` (D-041).
+    pub caller: Option<String>,
+    /// Whether it may clear an emergency stop.
+    #[serde(default)]
+    pub may_reset: bool,
+}
+
+/// What a full deflection of a stream demands (D-041). Absent: the vessel
+/// takes no streams from the bus.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelmToml {
+    pub max_surge_n: f64,
+    pub max_yaw_nm: f64,
 }
 
 #[derive(Deserialize)]

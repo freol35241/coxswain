@@ -11,7 +11,7 @@ use coxswain_supervisor::{Directive, FailsafeCause};
 pub enum Trigger {
     Request,
     Release,
-    Unregister,
+    HandOver,
     Arm,
     Disarm,
     /// A stop source's report (D-037).
@@ -23,7 +23,7 @@ pub enum ConnCause {
     Granted,
     Preempted,
     Released,
-    Unregistered,
+    HandedOver,
     HolderLost,
     Armed,
     Disarmed,
@@ -79,7 +79,7 @@ impl ConnWatch {
             Trigger::Request if self.conn == ConnState::Unheld => ConnCause::Granted,
             Trigger::Request => ConnCause::Preempted,
             Trigger::Release => ConnCause::Released,
-            Trigger::Unregister => ConnCause::Unregistered,
+            Trigger::HandOver => ConnCause::HandedOver,
             Trigger::Arm => ConnCause::Armed,
             Trigger::Disarm => ConnCause::Disarmed,
             Trigger::Stop => ConnCause::Stopped,
@@ -186,15 +186,11 @@ mod tests {
             .unwrap();
         assert_eq!(c.cause, ConnCause::Stopped);
         let c = w
-            .after(
-                Trigger::Unregister,
-                ConnState::Unheld,
-                ArmingState::Disarmed,
-            )
+            .after(Trigger::HandOver, ConnState::Held(B), ArmingState::Disarmed)
             .unwrap();
         assert_eq!(
             (c.cause, c.previous_holder),
-            (ConnCause::Unregistered, Some(A))
+            (ConnCause::HandedOver, Some(A))
         );
     }
 

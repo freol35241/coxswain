@@ -19,19 +19,18 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "common/station.rs"]
+mod station;
+
 use coxswain_contract::{
-    ActuatorOutputs, BoundedList, ClaimantId, GeoPoint, MeasurementKind, ModelParams, Setpoint,
-    Timestamp,
+    ActuatorOutputs, BoundedList, GeoPoint, MeasurementKind, ModelParams, Timestamp,
 };
-use coxswain_keelson::{
-    BusEffectorKind, BusSensorKind, ClaimantClient, ConnReplyResult, KeelsonBusPeer, Observer,
-    StdSource,
-};
+use coxswain_keelson::{BusEffectorKind, BusSensorKind, KeelsonBusPeer, Observer, StdSource};
 use coxswain_manifest::CompiledManifest;
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator};
@@ -40,7 +39,6 @@ use zenoh::Wait;
 const BASE_PATH: &str = "keelson";
 const VESSEL_ID: &str = "cx-sil-rig-01";
 const SIL_ENTITY: &str = "cx-sil-rig-01-sil";
-const CLAIMANT: ClaimantId = ClaimantId(7);
 const BRING_UP: Duration = Duration::from_secs(30);
 const SEED: &[u8] = include_bytes!("../../coxswain-manifest/tests/test_key.seed");
 
@@ -468,67 +466,6 @@ impl Drop for Plant {
     }
 }
 
-// ---------------------------------------------------------------- claimant
-
-fn rpc(
-    what: &str,
-    call: impl Fn() -> Result<ConnReplyResult, coxswain_keelson::Error>,
-) -> ConnReplyResult {
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match call() {
-            Ok(result) => return result,
-            Err(e) => {
-                assert!(Instant::now() < deadline, "{what}: {e}");
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-}
-
-/// Publishes the staged setpoint at 2 Hz; the stream is the heartbeat.
-struct Pump {
-    setpoint: Arc<Mutex<Option<Setpoint>>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Pump {
-    fn start(session: zenoh::Session) -> Self {
-        let setpoint = Arc::new(Mutex::new(None));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (staged, stopping) = (setpoint.clone(), stop.clone());
-        let handle = std::thread::spawn(move || {
-            let client = ClaimantClient::new(session, BASE_PATH, VESSEL_ID, CLAIMANT);
-            while !stopping.load(Ordering::Relaxed) {
-                let current = *staged.lock().unwrap();
-                if let Some(sp) = current {
-                    let _ = client.publish_setpoint(&sp);
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        });
-        Self {
-            setpoint,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    fn set(&self, sp: Setpoint) {
-        *self.setpoint.lock().unwrap() = Some(sp);
-    }
-}
-
-impl Drop for Pump {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 fn wait_std(health: &Receiver<coxswain_keelson::HealthUpdate>, label: &str, want: StdSource) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -552,7 +489,8 @@ fn wait_std(health: &Receiver<coxswain_keelson::HealthUpdate>, label: &str, want
 
 #[test]
 fn external_plant_over_a_keelson_bus() {
-    let manifest = coxswain_manifest::compile(MANIFEST).expect("rig manifest compiles");
+    let manifest = coxswain_manifest::compile(&format!("{MANIFEST}{}", station::STATION_TOML))
+        .expect("rig manifest compiles");
     let h = Harness::spawn(&manifest);
     let plant = Plant::start(h.session(), &manifest);
 
@@ -575,30 +513,12 @@ fn external_plant_over_a_keelson_bus() {
 
     // 3. Hold station over the external plant. The decoy enrichment fix a
     // kilometre north must never pull the estimate.
-    let claimant = ClaimantClient::new(session.clone(), BASE_PATH, VESSEL_ID, CLAIMANT);
-    assert_eq!(rpc("register", || claimant.register()), ConnReplyResult::Ok);
-    assert_eq!(
-        rpc("request_conn", || claimant.request_conn()),
-        ConnReplyResult::Ok
-    );
-    let pump = Pump::start(session.clone());
-    pump.set(Setpoint::StationKeep { position: first });
-    let deadline = Instant::now() + BRING_UP;
-    loop {
-        match rpc("arm", || claimant.arm()) {
-            ConnReplyResult::Ok => break,
-            ConnReplyResult::RefusedEstimator => {}
-            ConnReplyResult::NotHolder => {
-                assert_eq!(
-                    rpc("re-request_conn", || claimant.request_conn()),
-                    ConnReplyResult::Ok
-                );
-            }
-            other => panic!("arm refused: {other:?}"),
-        }
-        assert!(Instant::now() < deadline, "arm never succeeded");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let client = station::station(session.clone(), BASE_PATH, VESSEL_ID);
+    station::own(&client);
+    client
+        .set_target(first.lat_rad.to_degrees(), first.lon_rad.to_degrees())
+        .unwrap();
+    station::arm(&client);
     let hold = h.collect_for(Duration::from_secs(15));
     let max_radius = hold
         .iter()
@@ -623,5 +543,4 @@ fn external_plant_over_a_keelson_bus() {
         s.failsafe.as_deref() == Some("PositionDegraded")
     });
     println!("keelson rig: PositionDegraded at t={:.0} s", degraded.t_s);
-    drop(pump);
 }
