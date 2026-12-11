@@ -95,8 +95,14 @@ impl Core {
         self.supervisor.register(id, now)
     }
 
-    pub fn request_conn(&mut self, id: ClaimantId, now: Timestamp) -> Result<(), ClaimError> {
-        self.supervisor.request_conn(id, now)
+    /// Connects `axes` in the same step as the grant (D-041).
+    pub fn request_conn(
+        &mut self,
+        id: ClaimantId,
+        axes: Axes,
+        now: Timestamp,
+    ) -> Result<(), ClaimError> {
+        self.supervisor.request_conn(id, axes, now)
     }
 
     pub fn release_conn(&mut self, id: ClaimantId) -> Result<(), ClaimError> {
@@ -138,7 +144,7 @@ impl Core {
         self.supervisor.order(id, sp)
     }
 
-    /// Connects the holder's streams, or with no axes disconnects them.
+    /// Connects the holder's streams, or with `Axes::NONE` disconnects them.
     pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
         self.supervisor.connect(id, axes, now)
     }

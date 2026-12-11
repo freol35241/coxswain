@@ -480,7 +480,13 @@ fn rejects_unknown_schema_version() {
 // D-041: a stream goes stale before its owner is lost, and not at once.
 #[test]
 fn stream_stale_bounds() {
-    for (ms, ok) in [(0, false), (1, true), (1000, true), (1001, false)] {
+    for (ms, ok) in [
+        (0, false),
+        (199, false),
+        (200, true),
+        (1000, true),
+        (1001, false),
+    ] {
         let src = patched(
             "stream_stale_ms         = 500",
             &format!("stream_stale_ms = {ms}"),

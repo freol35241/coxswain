@@ -50,7 +50,7 @@ use coxswain_contract::{
     HealthLevel, License, ModelParams, PowerStatus, SensorConfig, SensorId, SensorRole, Setpoint,
     SupervisorConfig, Timestamp, VesselConfig, VesselState,
 };
-use coxswain_hosted::{Core, FailsafeCause};
+use coxswain_hosted::{Axes, Core, FailsafeCause};
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
@@ -332,7 +332,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
                 // A request counts as a heartbeat whether or not it is
                 // granted (coxswain-supervisor::Supervisor::request_conn).
                 last_heartbeat[i] = Some(now);
-                if core.request_conn(id, now).is_ok() {
+                if core.request_conn(id, Axes::NONE, now).is_ok() {
                     request_conn_ok.push(id);
                     events.push(format!("request_conn({id:?}) ok"));
                 }

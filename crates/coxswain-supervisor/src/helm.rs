@@ -21,6 +21,10 @@ pub struct Axes {
 }
 
 impl Axes {
+    pub const NONE: Axes = Axes {
+        surge: false,
+        yaw: false,
+    };
     pub const ALL: Axes = Axes {
         surge: true,
         yaw: true,
@@ -44,78 +48,110 @@ pub(crate) enum Helm {
     Streams(Streams),
 }
 
-#[derive(Copy, Clone)]
+impl Helm {
+    /// This helm with streams connected on `axes` in its place, which is how
+    /// a change of hands leaves no gap (D-041): the old output drives on until
+    /// the new streams speak, or goes stale when it would have anyway. So
+    /// connecting again and again keeps nothing alive. `same_holder` says
+    /// whose streams these replace: a holder's own keep the time they were
+    /// last heard.
+    pub(crate) fn connect(&self, axes: Axes, same_holder: bool, now: Timestamp) -> Helm {
+        if axes == Axes::NONE {
+            return match self {
+                Helm::Streams(_) => Helm::Empty,
+                _ => *self,
+            };
+        }
+        let old = match self {
+            Helm::Empty => Streams::default(),
+            Helm::Order(sp) => Streams {
+                order: Some((*sp, now)),
+                ..Streams::default()
+            },
+            Helm::Streams(streams) => *streams,
+        };
+        let stream = |connect: bool, old: Option<Stream>| {
+            connect.then(|| Stream {
+                heard: old.filter(|_| same_holder).map_or(now, |s| s.heard),
+                sample: old.and_then(|s| s.sample),
+            })
+        };
+        Helm::Streams(Streams {
+            order: old.order,
+            surge: stream(axes.surge, old.surge),
+            yaw: stream(axes.yaw, old.yaw),
+        })
+    }
+
+    /// Ends the order in force, or the one streams are keeping.
+    pub(crate) fn end_order(&mut self) {
+        match self {
+            Helm::Order(_) => *self = Helm::Empty,
+            Helm::Streams(streams) => streams.order = None,
+            Helm::Empty => {}
+        }
+    }
+}
+
+#[derive(Copy, Clone, Default)]
 pub(crate) struct Streams {
-    connected: Timestamp,
-    /// The output before the streams were connected, kept until they speak.
-    previous: Setpoint,
+    /// The order these streams ended, kept until one speaks, and when.
+    order: Option<(Setpoint, Timestamp)>,
     surge: Option<Stream>,
     yaw: Option<Stream>,
 }
 
-/// A connected stream and its latest sample, newtons or newton metres.
-#[derive(Copy, Clone, Default)]
+/// A connected stream.
+#[derive(Copy, Clone)]
 struct Stream {
-    last: Option<(f64, Timestamp)>,
+    /// Its latest sample, or when it was connected.
+    heard: Timestamp,
+    /// The latest sample in newtons or newton metres. Until it has one of its
+    /// own, that of the stream it replaced.
+    sample: Option<(f64, Timestamp)>,
 }
 
 impl Streams {
-    pub(crate) fn new(axes: Axes, previous: Setpoint, now: Timestamp) -> Self {
-        Self {
-            connected: now,
-            previous,
-            surge: axes.surge.then(Stream::default),
-            yaw: axes.yaw.then(Stream::default),
-        }
-    }
-
     pub(crate) fn sample(&mut self, axis: Axis, value: f64, now: Timestamp) {
         let stream = match axis {
             Axis::Surge => &mut self.surge,
             Axis::Yaw => &mut self.yaw,
         };
         if let Some(stream) = stream {
-            stream.last = Some((value, now));
+            *stream = Stream {
+                heard: now,
+                sample: Some((value, now)),
+            };
+            self.order = None;
         }
     }
 
     /// A connected stream has been silent for longer than `window`. One that
     /// has never spoken is silent since it was connected.
     pub(crate) fn silent(&self, window: Duration, now: Timestamp) -> bool {
-        [self.surge, self.yaw].iter().flatten().any(|stream| {
-            let heard = stream.last.map_or(self.connected, |(_, t)| t);
-            now.saturating_duration_since(heard) > window
-        })
-    }
-
-    /// The setpoint the streams amount to. A stale stream is neutral, as is
-    /// an axis with none. One not heard yet keeps the previous output for up
-    /// to `stale_after`: the whole of it until any stream speaks, after which
-    /// only an effort has a part that belongs to the axis still waiting.
-    pub(crate) fn setpoint(&self, stale_after: Duration, now: Timestamp) -> Setpoint {
-        let fresh = |t| now.saturating_duration_since(t) <= stale_after;
-        let heard = [self.surge, self.yaw]
+        [self.surge, self.yaw]
             .iter()
             .flatten()
-            .any(|s| s.last.is_some());
-        if !heard && fresh(self.connected) {
-            return self.previous;
+            .any(|stream| now.saturating_duration_since(stream.heard) > window)
+    }
+
+    /// The setpoint the streams amount to. An axis is neutral without a
+    /// stream, and when its stream is stale.
+    pub(crate) fn setpoint(&self, stale_after: Duration, now: Timestamp) -> Setpoint {
+        let fresh = |t| now.saturating_duration_since(t) <= stale_after;
+        if let Some((sp, ended)) = self.order
+            && fresh(ended)
+        {
+            return sp;
         }
-        let (surge_n, yaw_nm) = match self.previous {
-            Setpoint::DirectEffort(f) => (f.surge_n, f.yaw_nm),
-            _ => (0.0, 0.0),
-        };
-        let value = |stream: Option<Stream>, previous: f64| match stream {
-            Some(Stream {
-                last: Some((value, t)),
-            }) if fresh(t) => value,
-            Some(Stream { last: None }) if fresh(self.connected) => previous,
+        let value = |stream: Option<Stream>| match stream.and_then(|s| s.sample) {
+            Some((value, t)) if fresh(t) => value,
             _ => 0.0,
         };
         Setpoint::DirectEffort(ForceDemand {
-            surge_n: value(self.surge, surge_n),
+            surge_n: value(self.surge),
             sway_n: 0.0,
-            yaw_nm: value(self.yaw, yaw_nm),
+            yaw_nm: value(self.yaw),
         })
     }
 }

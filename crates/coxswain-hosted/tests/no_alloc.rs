@@ -29,7 +29,7 @@ use coxswain_contract::{
     ModelParams, PowerStatus, SensorConfig, SensorId, SensorRole, Setpoint, SupervisorConfig,
     Timestamp, VesselConfig,
 };
-use coxswain_hosted::Core;
+use coxswain_hosted::{Axes, Core};
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
 /// Counts heap allocations made while `ARMED` is set; wraps `System` (the
@@ -176,7 +176,7 @@ fn control_tick_allocates_nothing() {
         core.tick(sim.now());
     }
     core.register(TELEOP, sim.now()).unwrap();
-    core.request_conn(TELEOP, sim.now()).unwrap();
+    core.request_conn(TELEOP, Axes::NONE, sim.now()).unwrap();
     core.arm(TELEOP).unwrap();
     core.order(
         TELEOP,

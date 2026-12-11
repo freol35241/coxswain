@@ -16,7 +16,7 @@ use coxswain_contract::{
     SensorConfig, SensorId, SensorRole, Setpoint, StopSource, SupervisorConfig, Timestamp,
     VesselConfig,
 };
-use coxswain_hosted::{ArmError, Core, FailsafeCause, HelmError, TickOutput};
+use coxswain_hosted::{ArmError, Axes, Core, FailsafeCause, HelmError, TickOutput};
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
@@ -218,7 +218,7 @@ impl Harness {
         }
         let now = self.sim.now();
         self.core.register(TELEOP, now).unwrap();
-        self.core.request_conn(TELEOP, now).unwrap();
+        self.core.request_conn(TELEOP, Axes::NONE, now).unwrap();
     }
 
     fn bring_up(&mut self) {
@@ -294,7 +294,7 @@ impl UnderactuatedHarness {
         }
         let now = self.sim.now();
         self.core.register(TELEOP, now).unwrap();
-        self.core.request_conn(TELEOP, now).unwrap();
+        self.core.request_conn(TELEOP, Axes::NONE, now).unwrap();
         self.core.arm(TELEOP).unwrap();
     }
 }
@@ -674,7 +674,7 @@ fn higher_priority_claimant_preempts_conn_cleanly() {
 
     let now = h.sim.now();
     h.core.register(RC, now).unwrap();
-    h.core.request_conn(RC, now).unwrap();
+    h.core.request_conn(RC, Axes::NONE, now).unwrap();
     h.core.order(RC, north(0.0)).unwrap();
 
     let out = h.step();
@@ -701,14 +701,16 @@ fn an_order_outlives_its_holder_but_not_the_conn() {
 
     let now = h.sim.now();
     h.core.register(RC, now).unwrap();
-    h.core.request_conn(RC, now).unwrap();
+    h.core.request_conn(RC, Axes::NONE, now).unwrap();
     assert_eq!(h.step().directive.setpoint, north(1.0));
     h.core.order(RC, north(0.5)).unwrap();
     assert_eq!(h.core.order(TELEOP, north(1.0)), Err(HelmError::NotHolder));
     assert_eq!(h.step().directive.setpoint, north(0.5));
 
     h.core.release_conn(RC).unwrap();
-    h.core.request_conn(TELEOP, h.sim.now()).unwrap();
+    h.core
+        .request_conn(TELEOP, Axes::NONE, h.sim.now())
+        .unwrap();
     let out = h.step();
     assert_eq!(out.directive.conn, ConnState::Held(TELEOP));
     assert_eq!(out.directive.arming, ArmingState::Armed);

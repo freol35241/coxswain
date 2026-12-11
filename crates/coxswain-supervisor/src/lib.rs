@@ -10,8 +10,8 @@
 mod geofence;
 mod helm;
 
+use helm::Helm;
 pub use helm::{Axes, Axis, HelmError};
-use helm::{Helm, Streams};
 
 use coxswain_contract::{
     AUTONOMY, ArmingState, ClaimantId, ConnGrantDefault, ConnState, EstimatorHealth, GeoPoint,
@@ -31,6 +31,8 @@ pub enum ClaimError {
     NotHolder,
     /// `AUTONOMY` is pre-registered and cannot unregister (D-038).
     Permanent,
+    /// A stop source is engaged (D-037).
+    Stopped,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -131,9 +133,6 @@ pub struct Supervisor {
     silence_stop: bool,
     /// What the holder has in force (D-041).
     helm: Helm,
-    /// The latest tick's setpoint, which freshly connected streams keep
-    /// until they speak.
-    output: Setpoint,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -179,7 +178,6 @@ impl Supervisor {
             stops: [StopInput::default(); MAX_STOP_SOURCES],
             silence_stop: false,
             helm: Helm::Empty,
-            output: Setpoint::Idle,
         }
     }
 
@@ -222,7 +220,14 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn request_conn(&mut self, id: ClaimantId, now: Timestamp) -> Result<(), ClaimError> {
+    /// `axes` are connected in the same step (see `connect`), except under a
+    /// stop, when a claimant may take the conn but not steer.
+    pub fn request_conn(
+        &mut self,
+        id: ClaimantId,
+        axes: Axes,
+        now: Timestamp,
+    ) -> Result<(), ClaimError> {
         // A request counts as a heartbeat whether or not it is granted.
         let Some(claimant) = self.claimant_mut(id) else {
             return Err(ClaimError::Unregistered);
@@ -235,14 +240,14 @@ impl Supervisor {
             // priorities existed.
             ConnState::Held(holder) => {
                 if self.priority_of(id) > self.priority_of(holder) {
-                    self.grant(id);
+                    self.grant(id, axes, now);
                     Ok(())
                 } else {
                     Err(ClaimError::ConnHeld)
                 }
             }
             ConnState::Unheld => {
-                self.grant(id);
+                self.grant(id, axes, now);
                 Ok(())
             }
         }
@@ -250,44 +255,40 @@ impl Supervisor {
 
     /// The holder gives the conn to `to` by consent, whatever the priorities
     /// (D-041). One call, so that a refusal cannot cost the holder the conn.
-    /// Counts as a heartbeat of the new holder.
+    /// Counts as a heartbeat of the new holder, whose `axes` are connected in
+    /// the same step. Refused under a stop.
     pub fn hand_over(
         &mut self,
         id: ClaimantId,
         to: ClaimantId,
+        axes: Axes,
         now: Timestamp,
     ) -> Result<(), ClaimError> {
         if self.conn != ConnState::Held(id) {
             return Err(ClaimError::NotHolder);
         }
-        self.heartbeat(to, now)?;
-        if to != id {
-            self.grant(to);
+        if self.stopped() {
+            return Err(ClaimError::Stopped);
         }
+        self.heartbeat(to, now)?;
+        self.grant(to, axes, now);
         Ok(())
     }
 
-    /// The old holder's streams end with the grant, its order does not
-    /// (D-041).
-    fn grant(&mut self, id: ClaimantId) {
+    /// The old holder's streams end with the grant. Its order stands unless
+    /// the new holder connects streams (D-041), or the vessel is disarmed:
+    /// then nothing is driving that could be taken over, and arming must not
+    /// start what someone else ordered.
+    fn grant(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) {
         self.conn = ConnState::Held(id);
         // A fresh grant is the only thing that clears a latched claimant-lost
         // failsafe: someone answers for the vessel again.
         self.claimant_lost = None;
-        self.disconnect();
-    }
-
-    fn disconnect(&mut self) {
-        if matches!(self.helm, Helm::Streams(_)) {
-            self.helm = Helm::Empty;
+        if self.arming == ArmingState::Disarmed {
+            self.helm.end_order();
         }
-    }
-
-    /// Ends whatever is in force, and leaves nothing for a stream connected
-    /// before the next tick to keep.
-    fn clear_helm(&mut self) {
-        self.helm = Helm::Empty;
-        self.output = Setpoint::Idle;
+        let axes = if self.stopped() { Axes::NONE } else { axes };
+        self.helm = self.helm.connect(axes, false, now);
     }
 
     fn may_steer(&self, id: ClaimantId) -> Result<(), HelmError> {
@@ -301,8 +302,8 @@ impl Supervisor {
     }
 
     /// An order from the holder. Stands until replaced, through a change of
-    /// holder too; a stop, connecting streams, or the conn passing to nobody
-    /// ends it for good (D-041).
+    /// holder too; disarming, a stop, connecting streams, or the conn passing
+    /// to nobody ends it for good (D-041).
     pub fn order(&mut self, id: ClaimantId, sp: Setpoint) -> Result<(), HelmError> {
         self.may_steer(id)?;
         if matches!(self.helm, Helm::Streams(_)) {
@@ -313,18 +314,14 @@ impl Supervisor {
     }
 
     /// Connects the holder's streams in place of any it had, ending the order
-    /// in force. No axes disconnects them. While streams are connected they
+    /// in force. `Axes::NONE` disconnects them. While streams are connected they
     /// alone prove the holder alive: `heartbeat` does not.
     pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
         self.may_steer(id)?;
         if let Some(c) = self.claimant_mut(id) {
             c.last_heartbeat = Some(now);
         }
-        if axes == Axes::default() {
-            self.disconnect();
-        } else {
-            self.helm = Helm::Streams(Streams::new(axes, self.output, now));
-        }
+        self.helm = self.helm.connect(axes, true, now);
         Ok(())
     }
 
@@ -352,7 +349,7 @@ impl Supervisor {
             return Err(ClaimError::NotHolder);
         }
         self.conn = ConnState::Unheld;
-        self.clear_helm();
+        self.helm = Helm::Empty;
         // Releasing while armed abandons a vessel that can actuate: same
         // semantics as a lost claimant, it holds station on its own
         // authority (D-008). A clean release while disarmed just returns
@@ -408,7 +405,7 @@ impl Supervisor {
             self.arming = ArmingState::Disarmed;
             // Here as well as in `tick`: a stop engaged and released between
             // two ticks still ends what was in force.
-            self.clear_helm();
+            self.helm = Helm::Empty;
         }
     }
 
@@ -457,6 +454,7 @@ impl Supervisor {
             return Err(ArmError::NotHolder);
         }
         self.arming = ArmingState::Disarmed;
+        self.helm.end_order();
         Ok(())
     }
 
@@ -521,7 +519,7 @@ impl Supervisor {
             };
             if stale {
                 self.conn = ConnState::Unheld;
-                self.clear_helm();
+                self.helm = Helm::Empty;
                 self.claimant_lost = Some(self.hold_setpoint());
             }
         }
@@ -603,7 +601,7 @@ impl Supervisor {
         let stopped = self.stopped();
         if stopped {
             self.arming = ArmingState::Disarmed;
-            self.clear_helm();
+            self.helm = Helm::Empty;
         }
 
         if critical_voltage {
@@ -611,6 +609,7 @@ impl Supervisor {
             // battery ends worse than drifting. Disarming persists after
             // the voltage recovers; re-arming is the holder's call.
             self.arming = ArmingState::Disarmed;
+            self.helm.end_order();
         }
 
         let failsafe = if stopped {
@@ -646,7 +645,6 @@ impl Supervisor {
                 Helm::Empty => Setpoint::Idle,
             }
         };
-        self.output = setpoint;
 
         Directive {
             setpoint,

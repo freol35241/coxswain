@@ -1045,7 +1045,8 @@ it; until then the network is trusted, D-034). The manifest declares each one:
   caller must give it to at least one. With no caller declared anyone may
   reset, which is Keelson's rule.
 - `[supervisor] stream_stale_ms`, when a connected stream counts as stale. At
-  most `claimant_heartbeat_ms`, or the owner would be lost first.
+  most `claimant_heartbeat_ms`, or the owner would be lost first, and at least
+  200, two control ticks.
 
 Declared callers are registered at boot and stay registered, so D-038's
 inferred unregister is not needed. The RC claimant cannot have a `caller`,
@@ -1109,13 +1110,17 @@ let a client that may own a control group declare one.
 **Orders and streams.** A setpoint is now one of two things:
 
 - An order (`vehicle_navigation/v1`) stands until replaced. It survives a
-  handover and a take between stations. A stop, a connected stream, RC taking
-  the conn, a release to nobody, or losing the holder ends it, and it never
-  resumes by itself.
+  handover and a take between stations while the vessel is armed. Disarming,
+  a stop, a connected stream, RC taking the conn, a release to nobody, or
+  losing the holder ends it, and it never resumes by itself. An order given
+  while disarmed starts on arming, but only for the holder that gave it. A
+  failsafe that leaves the vessel armed (position degraded, geofence)
+  interrupts the order and does not end it: the holder is there to change it.
 - A stream (`vehicle_control/v1` axes, RC sticks) belongs to the holder that
   connected it. A grant with a mapping keeps the previous output until the
-  new stream's first sample, for at most `stream_stale_ms`. A stale stream is
-  neutral. Orders are refused while streams are connected: the holder
+  new stream's first sample, for at most `stream_stale_ms`: from the sample
+  it came from, or from when the order ended. So connecting again keeps
+  nothing alive. A stale stream is neutral. Orders are refused while streams are connected: the holder
   disconnects them first, so an order never takes the helm out of someone's
   hands unasked. Keelson leaves this open.
 

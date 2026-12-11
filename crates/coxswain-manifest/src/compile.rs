@@ -101,7 +101,7 @@ pub enum ValidateError {
     /// D-025: two `[[claimant]]` entries declare the same runtime
     /// `ClaimantId`.
     DuplicateClaimantId(u16),
-    /// Zero would make every stream stale, and past `claimant_heartbeat_ms`
+    /// Below `STREAM_STALE_MIN_MS` a live stream would look stale, and past `claimant_heartbeat_ms`
     /// the owner is lost first (D-041).
     StreamStaleOutOfRange {
         stream_stale_ms: u64,
@@ -362,7 +362,7 @@ impl std::fmt::Display for ValidateError {
                 claimant_heartbeat_ms,
             } => write!(
                 f,
-                "stream_stale_ms {stream_stale_ms} must be above 0 and at most \
+                "stream_stale_ms {stream_stale_ms} must be at least {STREAM_STALE_MIN_MS} and at most \
                  claimant_heartbeat_ms {claimant_heartbeat_ms}"
             ),
             Self::DuplicateClaimantId(id) => write!(f, "duplicate claimant id {id}"),
@@ -682,6 +682,10 @@ fn board_ports(board: &str) -> Result<Option<&'static [&'static str]>, ValidateE
         .ok_or_else(|| ValidateError::UnknownBoard(board.to_string()))
 }
 
+/// Two control ticks on either profile: a sample is judged a tick at a time,
+/// so any less makes a stream that misses one tick flicker to neutral.
+const STREAM_STALE_MIN_MS: u64 = 200;
+
 /// Keelson's own default base path.
 const KEELSON_BASE_PATH_DEFAULT: &str = "keelson";
 
@@ -913,7 +917,7 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
         m.supervisor.stream_stale_ms,
         m.supervisor.claimant_heartbeat_ms,
     );
-    if stream_stale_ms == 0 || stream_stale_ms > claimant_heartbeat_ms {
+    if !(STREAM_STALE_MIN_MS..=claimant_heartbeat_ms).contains(&stream_stale_ms) {
         return Err(ValidateError::StreamStaleOutOfRange {
             stream_stale_ms,
             claimant_heartbeat_ms,

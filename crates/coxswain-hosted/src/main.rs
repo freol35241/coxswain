@@ -211,6 +211,7 @@ fn claim_reply(result: Result<(), ClaimError>) -> ConnReplyResult {
         Err(ClaimError::ConnHeld) => ConnReplyResult::ConnHeld,
         Err(ClaimError::NotHolder) => ConnReplyResult::NotHolder,
         Err(ClaimError::Permanent) => ConnReplyResult::Permanent,
+        Err(ClaimError::Stopped) => ConnReplyResult::RefusedStop,
     }
 }
 
@@ -830,7 +831,8 @@ fn apply_rc_events(
                 Some(Trigger::Stop)
             }
             (rc::Event::TakeoverEngaged, Some(id)) => {
-                let _ = core.request_conn(id, now);
+                // With the sticks in the same step, which ends any order.
+                let _ = core.request_conn(id, Axes::ALL, now);
                 Some(Trigger::Request)
             }
             (rc::Event::TakeoverReleased, Some(id)) => {
@@ -1548,7 +1550,7 @@ fn run() -> Result<(), String> {
             let (result, trigger) = match event {
                 ConnEvent::Register(id) => (claim_reply(core.register(id, now)), None),
                 ConnEvent::RequestConn(id) => (
-                    claim_reply(core.request_conn(id, now)),
+                    claim_reply(core.request_conn(id, Axes::NONE, now)),
                     Some(Trigger::Request),
                 ),
                 ConnEvent::ReleaseConn(id) => {

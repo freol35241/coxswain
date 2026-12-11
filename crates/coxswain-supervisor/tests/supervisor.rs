@@ -224,7 +224,7 @@ fn autonomy_default_grant_per_config() {
     let mut sup = Supervisor::new(&config(ConnGrantDefault::None, GeofenceAction::Hold));
     assert_eq!(sup.conn(), ConnState::Unheld);
     // AUTONOMY is still pre-registered and may claim like anyone else.
-    sup.request_conn(AUTONOMY, ts(0)).unwrap();
+    sup.request_conn(AUTONOMY, Axes::NONE, ts(0)).unwrap();
     assert_eq!(sup.conn(), ConnState::Held(AUTONOMY));
 }
 
@@ -260,7 +260,7 @@ fn double_register_rejected() {
 fn request_conn_by_unregistered_fails() {
     let mut sup = Supervisor::new(&config(ConnGrantDefault::None, GeofenceAction::Hold));
     assert_eq!(
-        sup.request_conn(OTHER, ts(0)),
+        sup.request_conn(OTHER, Axes::NONE, ts(0)),
         Err(ClaimError::Unregistered)
     );
 }
@@ -269,9 +269,15 @@ fn request_conn_by_unregistered_fails() {
 fn request_on_held_conn_returns_conn_held() {
     let mut sup = Supervisor::new(&config(ConnGrantDefault::Autonomy, GeofenceAction::Hold));
     sup.register(OTHER, ts(0)).unwrap();
-    assert_eq!(sup.request_conn(OTHER, ts(1)), Err(ClaimError::ConnHeld));
+    assert_eq!(
+        sup.request_conn(OTHER, Axes::NONE, ts(1)),
+        Err(ClaimError::ConnHeld)
+    );
     // No self-renewal semantics: the holder re-requesting also gets ConnHeld.
-    assert_eq!(sup.request_conn(AUTONOMY, ts(1)), Err(ClaimError::ConnHeld));
+    assert_eq!(
+        sup.request_conn(AUTONOMY, Axes::NONE, ts(1)),
+        Err(ClaimError::ConnHeld)
+    );
     assert_eq!(sup.conn(), ConnState::Held(AUTONOMY));
 }
 
@@ -311,7 +317,7 @@ fn registration_and_request_count_as_heartbeats() {
     sup.register(OTHER, ts(0)).unwrap();
     // The request at t=500 refreshes the heartbeat, so at t=1400 the holder
     // is 900 ms old and alive.
-    sup.request_conn(OTHER, ts(500)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(500)).unwrap();
     let d = nominal_tick(&mut sup, ts(1_400));
     assert_eq!(d.conn, ConnState::Held(OTHER));
     // At t=1501 it is 1001 ms old and lost.
@@ -325,7 +331,8 @@ fn regrant_after_revocation() {
     let d = nominal_tick(&mut sup, ts(2 * HB_MS));
     assert_eq!(d.conn, ConnState::Unheld);
     // The lost claimant is still registered and may claim again.
-    sup.request_conn(AUTONOMY, ts(2 * HB_MS)).unwrap();
+    sup.request_conn(AUTONOMY, Axes::NONE, ts(2 * HB_MS))
+        .unwrap();
     let d = nominal_tick(&mut sup, ts(2 * HB_MS + 10));
     assert_eq!(d.conn, ConnState::Held(AUTONOMY));
     assert_eq!(d.failsafe, None);
@@ -342,7 +349,7 @@ fn higher_priority_preempts_the_conn() {
     assert_eq!(sup.conn(), ConnState::Held(AUTONOMY));
     // AUTONOMY is unlisted and defaults to priority 0; OTHER's declared 10
     // outranks it.
-    sup.request_conn(OTHER, ts(1)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(1)).unwrap();
     assert_eq!(sup.conn(), ConnState::Held(OTHER));
 }
 
@@ -351,7 +358,10 @@ fn equal_priority_does_not_preempt() {
     // Both unlisted: both default to priority 0.
     let mut sup = Supervisor::new(&config(ConnGrantDefault::Autonomy, GeofenceAction::Hold));
     sup.register(OTHER, ts(0)).unwrap();
-    assert_eq!(sup.request_conn(OTHER, ts(1)), Err(ClaimError::ConnHeld));
+    assert_eq!(
+        sup.request_conn(OTHER, Axes::NONE, ts(1)),
+        Err(ClaimError::ConnHeld)
+    );
     assert_eq!(sup.conn(), ConnState::Held(AUTONOMY));
 }
 
@@ -361,7 +371,10 @@ fn lower_priority_does_not_preempt() {
     let mut sup = Supervisor::new(&cfg);
     sup.register(OTHER, ts(0)).unwrap();
     // OTHER is unlisted and defaults to 0, below AUTONOMY's declared 10.
-    assert_eq!(sup.request_conn(OTHER, ts(1)), Err(ClaimError::ConnHeld));
+    assert_eq!(
+        sup.request_conn(OTHER, Axes::NONE, ts(1)),
+        Err(ClaimError::ConnHeld)
+    );
     assert_eq!(sup.conn(), ConnState::Held(AUTONOMY));
 }
 
@@ -374,7 +387,7 @@ fn preemption_is_a_clean_transfer_not_a_failsafe() {
     sup.arm(AUTONOMY).unwrap();
     sup.register(OTHER, ts(0)).unwrap();
 
-    sup.request_conn(OTHER, ts(1)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(1)).unwrap();
     let d = nominal_tick(&mut sup, ts(1));
     assert_eq!(d.conn, ConnState::Held(OTHER));
     // Arming survives the transfer untouched, and no failsafe latches: a
@@ -389,7 +402,7 @@ fn ex_holder_release_after_preemption_is_a_noop() {
     let cfg = config_with_priorities(ConnGrantDefault::Autonomy, &[(OTHER, 10)]);
     let mut sup = Supervisor::new(&cfg);
     sup.register(OTHER, ts(0)).unwrap();
-    sup.request_conn(OTHER, ts(1)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(1)).unwrap();
     assert_eq!(sup.conn(), ConnState::Held(OTHER));
     // AUTONOMY no longer holds the conn; release_conn checks holder
     // identity, so its release fails and OTHER keeps the conn.
@@ -417,7 +430,7 @@ fn grant_after_claimant_lost_clears_the_latch_for_any_new_holder() {
     assert_eq!(d.failsafe, Some(FailsafeCause::ClaimantLost));
 
     // OTHER, not AUTONOMY, claims the now-unheld conn.
-    sup.request_conn(OTHER, ts(2 * HB_MS)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(2 * HB_MS)).unwrap();
     let d = nominal_tick(&mut sup, ts(2 * HB_MS + 10));
     assert_eq!(d.conn, ConnState::Held(OTHER));
     assert_eq!(d.failsafe, None);
@@ -432,7 +445,7 @@ fn arm_requires_holding_the_conn() {
     nominal_tick(&mut sup, ts(0));
     assert_eq!(sup.arm(AUTONOMY), Err(ArmError::NotHolder));
     // Conn held by someone else.
-    sup.request_conn(AUTONOMY, ts(0)).unwrap();
+    sup.request_conn(AUTONOMY, Axes::NONE, ts(0)).unwrap();
     sup.register(OTHER, ts(0)).unwrap();
     assert_eq!(sup.arm(OTHER), Err(ArmError::NotHolder));
 }
@@ -1200,7 +1213,8 @@ fn claimant_lost_latches_until_regrant() {
     assert_eq!(d.failsafe, Some(FailsafeCause::ClaimantLost));
     assert_eq!(d.setpoint, Setpoint::StationKeep { position: inside() });
     // Only a fresh grant clears it.
-    sup.request_conn(AUTONOMY, ts(2 * HB_MS + 300)).unwrap();
+    sup.request_conn(AUTONOMY, Axes::NONE, ts(2 * HB_MS + 300))
+        .unwrap();
     let d = nominal_tick(&mut sup, ts(2 * HB_MS + 400));
     assert_eq!(d.failsafe, None);
     assert_eq!(d.setpoint, cruise());
@@ -1659,7 +1673,7 @@ fn unregister_frees_the_slot() {
     sup.register(late, ts(1)).unwrap();
     // Gone means gone: the next call from it is an unregistered one.
     assert_eq!(
-        sup.request_conn(OTHER, ts(2)),
+        sup.request_conn(OTHER, Axes::NONE, ts(2)),
         Err(ClaimError::Unregistered)
     );
     assert_eq!(sup.unregister(OTHER), Err(ClaimError::Unregistered));
@@ -1676,7 +1690,7 @@ fn autonomy_cannot_unregister() {
 fn holder_unregistering_while_armed_releases_and_holds_station() {
     let mut sup = Supervisor::new(&config(ConnGrantDefault::None, GeofenceAction::Hold));
     sup.register(OTHER, ts(0)).unwrap();
-    sup.request_conn(OTHER, ts(0)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(0)).unwrap();
     nominal_tick(&mut sup, ts(0));
     sup.arm(OTHER).unwrap();
 
@@ -1691,7 +1705,7 @@ fn holder_unregistering_while_armed_releases_and_holds_station() {
 fn holder_unregistering_while_disarmed_just_releases() {
     let mut sup = Supervisor::new(&config(ConnGrantDefault::None, GeofenceAction::Hold));
     sup.register(OTHER, ts(0)).unwrap();
-    sup.request_conn(OTHER, ts(0)).unwrap();
+    sup.request_conn(OTHER, Axes::NONE, ts(0)).unwrap();
     sup.unregister(OTHER).unwrap();
     assert_eq!(sup.conn(), ConnState::Unheld);
     let d = nominal_tick(&mut sup, ts(10));
@@ -1742,7 +1756,7 @@ fn steering() -> Supervisor {
 #[test]
 fn order_survives_a_handover_and_a_take() {
     let mut sup = cruising();
-    sup.hand_over(AUTONOMY, OTHER, ts(1)).unwrap();
+    sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
     let d = quiet_tick(&mut sup, 1);
     assert_eq!(d.conn, ConnState::Held(OTHER));
     assert_eq!((d.setpoint, d.failsafe), (cruise(), None));
@@ -1752,20 +1766,23 @@ fn order_survives_a_handover_and_a_take() {
     sup.register(OTHER, ts(0)).unwrap();
     nominal_tick(&mut sup, ts(0));
     sup.arm(AUTONOMY).unwrap();
-    sup.request_conn(OTHER, ts(1)).unwrap();
-    assert_eq!(quiet_tick(&mut sup, 1).setpoint, cruise());
+    sup.request_conn(OTHER, Axes::NONE, ts(1)).unwrap();
+    for ms in [1, 5_000, 10_000] {
+        sup.heartbeat(OTHER, ts(ms)).unwrap();
+        assert_eq!(quiet_tick(&mut sup, ms).setpoint, cruise());
+    }
 }
 
 #[test]
 fn hand_over_needs_the_holder_and_a_registered_receiver() {
     let mut sup = cruising();
     assert_eq!(
-        sup.hand_over(OTHER, OTHER, ts(1)),
+        sup.hand_over(OTHER, OTHER, Axes::NONE, ts(1)),
         Err(ClaimError::NotHolder)
     );
     // A refusal costs the holder nothing.
     assert_eq!(
-        sup.hand_over(AUTONOMY, ClaimantId(9), ts(1)),
+        sup.hand_over(AUTONOMY, ClaimantId(9), Axes::NONE, ts(1)),
         Err(ClaimError::Unregistered)
     );
     let d = quiet_tick(&mut sup, 1);
@@ -1776,22 +1793,23 @@ fn hand_over_needs_the_holder_and_a_registered_receiver() {
 fn hand_over_counts_as_the_new_holders_heartbeat() {
     let mut sup = cruising();
     sup.heartbeat(AUTONOMY, ts(5_000)).unwrap();
-    sup.hand_over(AUTONOMY, OTHER, ts(5_000)).unwrap();
+    sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(5_000))
+        .unwrap();
     assert_eq!(quiet_tick(&mut sup, 5_000).conn, ConnState::Held(OTHER));
 }
 
-/// None of the ways an order ends leaves it to come back with the next grant,
-/// nor lets a stream connected before the next tick keep it.
+/// None of the ways an order ends leaves it to come back, nor lets streams
+/// connected afterwards keep it.
 #[test]
 fn an_ended_order_never_resumes() {
     type End = fn(&mut Supervisor) -> u64;
-    let ends: [(&str, End); 4] = [
+    let ends: [(&str, End); 6] = [
         ("release", |sup| {
             sup.release_conn(AUTONOMY).unwrap();
             1
         }),
         ("unregister", |sup| {
-            sup.hand_over(AUTONOMY, OTHER, ts(1)).unwrap();
+            sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
             sup.unregister(OTHER).unwrap();
             1
         }),
@@ -1804,27 +1822,88 @@ fn an_ended_order_never_resumes() {
             sup.stop_report(StopSource::External, false, ts(1));
             1
         }),
+        ("disarm", |sup| {
+            sup.disarm(AUTONOMY).unwrap();
+            1
+        }),
+        ("critical voltage", |sup| {
+            for (ms, v) in [(1, V_CRIT), (2, V_OK)] {
+                tick(
+                    sup,
+                    ts(ms),
+                    &nominal(),
+                    Some(&state_at(inside())),
+                    &pw(ts(ms), v),
+                    None,
+                );
+            }
+            2
+        }),
     ];
     for (what, end) in ends {
-        for connect in [false, true] {
+        for axes in [Axes::NONE, Axes::ALL] {
             let mut sup = cruising();
             let ms = end(&mut sup);
-            let _ = sup.request_conn(AUTONOMY, ts(ms));
+            let _ = sup.request_conn(AUTONOMY, Axes::NONE, ts(ms));
             assert_eq!(sup.conn(), ConnState::Held(AUTONOMY), "{what}");
             sup.arm(AUTONOMY).unwrap();
-            if connect {
-                sup.connect(AUTONOMY, Axes::ALL, ts(ms)).unwrap();
-            }
+            sup.connect(AUTONOMY, axes, ts(ms)).unwrap();
             let d = quiet_tick(&mut sup, ms + 1);
             assert_eq!(d.arming, ArmingState::Armed, "{what}");
-            if what == "loss" && connect {
-                // What the vessel was doing by then: holding station.
-                assert!(matches!(d.setpoint, Setpoint::StationKeep { .. }));
+            let neutral = if axes == Axes::NONE {
+                Setpoint::Idle
             } else {
-                assert_eq!(d.setpoint, Setpoint::Idle, "{what}, connect {connect}");
-            }
+                effort(0.0, 0.0)
+            };
+            assert_eq!(d.setpoint, neutral, "{what}");
         }
     }
+}
+
+/// The streams that ended an order do not keep it past a disarm.
+#[test]
+fn disarming_ends_a_kept_order() {
+    let mut sup = cruising();
+    sup.connect(AUTONOMY, Axes::ALL, ts(0)).unwrap();
+    sup.disarm(AUTONOMY).unwrap();
+    sup.arm(AUTONOMY).unwrap();
+    assert_eq!(quiet_tick(&mut sup, 1).setpoint, effort(0.0, 0.0));
+}
+
+/// An order given while disarmed starts on arming, for whoever gave it only.
+#[test]
+fn arming_never_starts_another_holders_order() {
+    for hand_over in [false, true] {
+        let mut sup = cruising();
+        sup.disarm(AUTONOMY).unwrap();
+        sup.order(AUTONOMY, cruise()).unwrap();
+        let holder = if hand_over {
+            sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
+            OTHER
+        } else {
+            AUTONOMY
+        };
+        sup.arm(holder).unwrap();
+        let expected = if hand_over { Setpoint::Idle } else { cruise() };
+        assert_eq!(quiet_tick(&mut sup, 1).setpoint, expected);
+    }
+}
+
+/// A failsafe that leaves the vessel armed interrupts the order; it does not
+/// end it.
+#[test]
+fn an_order_outlasts_an_interrupting_failsafe() {
+    let mut sup = cruising();
+    let d = tick(
+        &mut sup,
+        ts(1),
+        &nominal(),
+        Some(&state_at(outside())),
+        &pw(ts(1), V_OK),
+        None,
+    );
+    assert_eq!(d.failsafe, Some(FailsafeCause::GeofenceBreach));
+    assert_eq!(quiet_tick(&mut sup, 2).setpoint, cruise());
 }
 
 /// A stop judged from silence ends the order like any other.
@@ -1859,8 +1938,7 @@ fn only_the_holder_steers_and_not_under_a_stop() {
 }
 
 #[test]
-fn streams_keep_the_previous_output_until_they_speak() {
-    // An order: until either stream speaks.
+fn streams_keep_the_order_they_end_until_they_speak() {
     let mut sup = cruising();
     sup.connect(AUTONOMY, Axes::ALL, ts(0)).unwrap();
     assert_eq!(quiet_tick(&mut sup, STALE_MS).setpoint, cruise());
@@ -1874,35 +1952,110 @@ fn streams_keep_the_previous_output_until_they_speak() {
         quiet_tick(&mut sup, STALE_MS + 1).setpoint,
         effort(0.0, 0.0)
     );
+}
 
-    // Another holder's effort: per axis. Only one axis connected: the other
-    // is neutral at once.
+/// The old holder's efforts drive until the new streams speak, each no longer
+/// than it would have under the old holder.
+#[test]
+fn a_transfer_with_streams_leaves_no_gap() {
     let mut sup = steering();
-    quiet_tick(&mut sup, 0);
-    sup.hand_over(AUTONOMY, OTHER, ts(1)).unwrap();
-    sup.connect(OTHER, Axes::ALL, ts(1)).unwrap();
-    assert_eq!(quiet_tick(&mut sup, 1).setpoint, effort(10.0, -5.0));
-    sup.sample(OTHER, Axis::Yaw, 2.0, ts(2));
-    assert_eq!(quiet_tick(&mut sup, 2).setpoint, effort(10.0, 2.0));
-    // The axis still waiting does not keep it for ever.
-    sup.sample(OTHER, Axis::Yaw, 2.0, ts(STALE_MS + 2));
+    sup.sample(AUTONOMY, Axis::Yaw, -6.0, ts(400));
+    sup.hand_over(AUTONOMY, OTHER, Axes::ALL, ts(450)).unwrap();
+    assert_eq!(quiet_tick(&mut sup, STALE_MS).setpoint, effort(10.0, -6.0));
+    sup.sample(OTHER, Axis::Yaw, 2.0, ts(STALE_MS));
+    assert_eq!(quiet_tick(&mut sup, STALE_MS).setpoint, effort(10.0, 2.0));
     assert_eq!(
-        quiet_tick(&mut sup, STALE_MS + 2).setpoint,
+        quiet_tick(&mut sup, STALE_MS + 1).setpoint,
         effort(0.0, 2.0)
     );
+    // Its own window: a heartbeat from the transfer, not from the old sample.
+    sup.sample(OTHER, Axis::Yaw, 2.0, ts(HB_MS + 450));
+    assert_eq!(
+        quiet_tick(&mut sup, HB_MS + 450).conn,
+        ConnState::Held(OTHER)
+    );
+    assert_eq!(quiet_tick(&mut sup, HB_MS + 451).conn, ConnState::Unheld);
+
+    // An axis the new holder does not connect is neutral at once.
+    let mut sup = steering();
     let yaw = Axes {
         yaw: true,
-        ..Axes::default()
+        ..Axes::NONE
     };
-    sup.connect(OTHER, yaw, ts(3)).unwrap();
-    sup.sample(OTHER, Axis::Yaw, 2.0, ts(3));
-    assert_eq!(quiet_tick(&mut sup, 3).setpoint, effort(0.0, 2.0));
+    sup.hand_over(AUTONOMY, OTHER, yaw, ts(1)).unwrap();
+    assert_eq!(quiet_tick(&mut sup, 1).setpoint, effort(0.0, -5.0));
+}
+
+/// A station that repeats its mapping while its streams are dead.
+#[test]
+fn connecting_again_keeps_nothing_alive() {
+    for speak in [true, false] {
+        let mut sup = if speak { steering() } else { cruising() };
+        for ms in (0..=HB_MS).step_by(100) {
+            sup.connect(AUTONOMY, Axes::ALL, ts(ms)).unwrap();
+            let d = quiet_tick(&mut sup, ms);
+            let kept = if speak { effort(10.0, -5.0) } else { cruise() };
+            let expected = if ms <= STALE_MS {
+                kept
+            } else {
+                effort(0.0, 0.0)
+            };
+            assert_eq!(d.setpoint, expected, "speak {speak}, {ms} ms");
+        }
+        assert_eq!(quiet_tick(&mut sup, HB_MS + 1).conn, ConnState::Unheld);
+    }
+
+    // Nor do orders kept by streams come back through a chain of holders.
+    let mut sup = cruising();
+    sup.connect(AUTONOMY, Axes::ALL, ts(0)).unwrap();
+    sup.hand_over(AUTONOMY, OTHER, Axes::ALL, ts(STALE_MS))
+        .unwrap();
+    assert_eq!(quiet_tick(&mut sup, STALE_MS).setpoint, cruise());
+    assert_eq!(
+        quiet_tick(&mut sup, STALE_MS + 1).setpoint,
+        effort(0.0, 0.0)
+    );
+}
+
+#[test]
+fn connecting_again_costs_a_live_stream_nothing() {
+    let mut sup = steering();
+    sup.connect(AUTONOMY, Axes::ALL, ts(1)).unwrap();
+    sup.sample(AUTONOMY, Axis::Surge, 11.0, ts(1));
+    assert_eq!(quiet_tick(&mut sup, 1).setpoint, effort(11.0, -5.0));
+}
+
+/// RC takes with its sticks in the same step, so a take that then stays
+/// silent steers nothing on the old holder's order.
+#[test]
+fn a_take_with_streams_ends_the_order() {
+    let cfg = config_with_priorities(ConnGrantDefault::Autonomy, &[(OTHER, 1)]);
+    let mut sup = Supervisor::new(&cfg);
+    sup.register(OTHER, ts(0)).unwrap();
+    quiet_tick(&mut sup, 0);
+    sup.arm(AUTONOMY).unwrap();
+    nominal_tick(&mut sup, ts(0));
+    sup.request_conn(OTHER, Axes::ALL, ts(1)).unwrap();
+    sup.sample(OTHER, Axis::Surge, 0.0, ts(1));
+    assert_eq!(quiet_tick(&mut sup, 1).setpoint, effort(0.0, 0.0));
+
+    // Under a stop it takes the conn and steers nothing.
+    let mut sup = Supervisor::new(&cfg);
+    sup.register(OTHER, ts(0)).unwrap();
+    sup.stop_report(StopSource::External, true, ts(0));
+    sup.request_conn(OTHER, Axes::ALL, ts(1)).unwrap();
+    assert_eq!(sup.conn(), ConnState::Held(OTHER));
+    assert!(!sup.connected(OTHER));
+    assert_eq!(
+        sup.hand_over(OTHER, AUTONOMY, Axes::NONE, ts(1)),
+        Err(ClaimError::Stopped)
+    );
 }
 
 #[test]
 fn a_transfer_disconnects_the_old_holders_streams() {
     let mut sup = steering();
-    sup.hand_over(AUTONOMY, OTHER, ts(1)).unwrap();
+    sup.hand_over(AUTONOMY, OTHER, Axes::NONE, ts(1)).unwrap();
     sup.sample(AUTONOMY, Axis::Surge, 10.0, ts(1));
     sup.sample(OTHER, Axis::Surge, 10.0, ts(1));
     assert_eq!(quiet_tick(&mut sup, 1).setpoint, Setpoint::Idle);
@@ -1942,7 +2095,8 @@ fn a_silent_stream_loses_the_holder() {
         assert_eq!(d.conn, ConnState::Unheld);
         assert_eq!(d.failsafe, Some(FailsafeCause::ClaimantLost));
         // A grant brings nothing back.
-        sup.request_conn(AUTONOMY, ts(HB_MS + 2)).unwrap();
+        sup.request_conn(AUTONOMY, Axes::NONE, ts(HB_MS + 2))
+            .unwrap();
         assert_eq!(
             quiet_tick(&mut sup, HB_MS + 2).setpoint,
             Setpoint::Idle,
@@ -1971,12 +2125,12 @@ fn under_a_stop_streams_only_prove_the_holder_alive() {
 fn orders_wait_for_the_streams_to_be_disconnected() {
     let mut sup = steering();
     assert_eq!(sup.order(AUTONOMY, cruise()), Err(HelmError::Streaming));
-    sup.connect(AUTONOMY, Axes::default(), ts(1)).unwrap();
+    sup.connect(AUTONOMY, Axes::NONE, ts(1)).unwrap();
     // The order the streams ended does not resume.
     assert_eq!(quiet_tick(&mut sup, 1).setpoint, Setpoint::Idle);
     sup.order(AUTONOMY, cruise()).unwrap();
     // Nothing to disconnect leaves an order alone.
-    sup.connect(AUTONOMY, Axes::default(), ts(2)).unwrap();
+    sup.connect(AUTONOMY, Axes::NONE, ts(2)).unwrap();
     assert_eq!(quiet_tick(&mut sup, 2).setpoint, cruise());
 }
 

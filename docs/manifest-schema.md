@@ -441,7 +441,7 @@ max_yaw_nm         = 60.0
   bus `node_id`, and Cyphal effector nodes together (D-029); Cyphal node ids and
   subject ids are within the wire ranges (`node_id` <= 127, `subject` <= 8191)
 - No duplicate claimant ids in `[[claimant]]` (D-025)
-- `supervisor.stream_stale_ms` is above 0 and at most `claimant_heartbeat_ms` (D-041)
+- `supervisor.stream_stale_ms` is at least 200 and at most `claimant_heartbeat_ms` (D-041)
 - Effectors and `[[actuator_node]]` are not both present: they are mutually
   exclusive actuation declarations (D-029)
 - Schema version compatible with target firmware version
