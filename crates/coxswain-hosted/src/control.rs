@@ -41,7 +41,7 @@ use crate::{
 /// How long a request may wait for the owner's consent.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Outcomes kept, so that a repeated call changes nothing.
+/// Calls remembered, so that a repeated call changes nothing.
 const REPLAYS_KEPT: usize = 64;
 
 /// A claimant that commands over Keelson.
@@ -95,13 +95,6 @@ struct Cause {
     reason: String,
 }
 
-struct Replay {
-    procedure: &'static str,
-    request_id: String,
-    id: ClaimantId,
-    outcome: Result<ControlOwnershipState, (Code, String)>,
-}
-
 pub struct Control {
     setup: Setup,
     streams: Streams,
@@ -117,7 +110,9 @@ pub struct Control {
     /// A cruise speed, and the core's count of ended orders when it was set.
     /// It is part of an order and ends with one.
     cruise: Option<(f64, u32)>,
-    replays: VecDeque<Replay>,
+    /// Calls that had their effect. One that was refused had none, and is
+    /// judged again when repeated: its token may have arrived since.
+    granted: VecDeque<(&'static str, String, ClaimantId)>,
     changes: Vec<ConnChange>,
     events: Vec<ControlOwnershipEvent>,
 }
@@ -151,7 +146,7 @@ impl Control {
             mapping: Mapping::default(),
             inputs: [(Input::None, wall); 2],
             cruise: None,
-            replays: VecDeque::new(),
+            granted: VecDeque::new(),
             changes: Vec::new(),
             events: Vec::new(),
         };
@@ -392,42 +387,27 @@ impl Control {
         let Some(id) = self.station(call.caller()).map(|s| s.id) else {
             return call.refuse(Code::PermissionDenied, "caller is not declared");
         };
-        let replay = self
-            .replays
+        let repeated = self
+            .granted
             .iter()
-            .find(|r| r.procedure == procedure && r.request_id == request_id && r.id == id);
-        let outcome = match replay {
-            Some(r) => r.outcome.clone(),
-            None => {
-                let result = if latched {
-                    refuse(Code::InvalidState, "emergency stop latched")
-                } else {
-                    self.transfer(request, id, &call, core, now, wall)
-                };
-                let outcome = match result {
-                    Ok(()) => Ok(self.state(core, now)),
-                    Err(Refusal(code, why)) => {
-                        let why = format!("{procedure}: {why}");
-                        self.record_refusal(&call, &request_id, &why);
-                        Err((code, why))
-                    }
-                };
-                if self.replays.len() == REPLAYS_KEPT {
-                    self.replays.pop_front();
-                }
-                self.replays.push_back(Replay {
-                    procedure,
-                    request_id,
-                    id,
-                    outcome: outcome.clone(),
-                });
-                outcome
+            .any(|(p, r, who)| *p == procedure && *r == request_id && *who == id);
+        if !repeated {
+            let result = if latched {
+                refuse(Code::InvalidState, "emergency stop latched")
+            } else {
+                self.transfer(request, id, &call, core, now, wall)
+            };
+            if let Err(Refusal(code, why)) = result {
+                let why = format!("{procedure}: {why}");
+                self.record_refusal(&call, &request_id, &why);
+                return call.refuse(code, &why);
             }
-        };
-        match outcome {
-            Ok(state) => call.reply(&state),
-            Err((code, why)) => call.refuse(code, &why),
+            if self.granted.len() == REPLAYS_KEPT {
+                self.granted.pop_front();
+            }
+            self.granted.push_back((procedure, request_id, id));
         }
+        call.reply(&self.state(core, now));
     }
 
     fn transfer(

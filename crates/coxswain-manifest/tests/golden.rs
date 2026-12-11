@@ -778,6 +778,17 @@ fn bad_stations_are_refused() {
             ..
         }
     ));
+    let anchor = "conn_grant_default      = \"none\"";
+    let boot = format!(
+        "{}\n[[claimant]]\nname = \"x\"\nid = 5\npriority = 0\ncaller = \"a/b\"\nmay_reset = true\n",
+        patched(anchor, "conn_grant_default = \"autonomy\"")
+    );
+    assert_eq!(expect_invalid(&boot), ValidateError::BootHolderHasNoCaller);
+    let named = boot.replace(
+        "name     = \"autonomy\"",
+        "name = \"autonomy\"\ncaller = \"a/nav\"",
+    );
+    assert!(coxswain_manifest::compile(&named).is_ok());
     let helm = format!("{EXAMPLE}\n[helm]\nmax_surge_n = 0.0\nmax_yaw_nm = 50.0\n");
     assert_eq!(
         expect_invalid(&helm),

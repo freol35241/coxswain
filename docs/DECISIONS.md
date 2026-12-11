@@ -1060,8 +1060,9 @@ the boot holder without being declared. Schema 11.
 A boot grant (`conn_grant_default = "autonomy"`) must prove itself like any
 other: an `AUTONOMY` with a `caller` keeps the conn only while alive as below,
 from `claimant_heartbeat` after boot. Otherwise a station would wait on the
-consent of an owner that is not there. Keelson starts with nobody in control;
-starting with autonomy is the manifest's declared exception.
+consent of an owner that is not there. For the same reason a manifest with
+callers and a boot grant must give `AUTONOMY` one. Keelson starts with nobody
+in control; starting with autonomy is the manifest's declared exception.
 
 **Ownership.**
 
@@ -1091,6 +1092,11 @@ vanishes if the vessel's own link drops too. Two costs, accepted: a hung
 process whose session lives keeps the conn, and after a dropped link the
 token can take zenoh's lease to go (10 s by default), during which the last
 order stands.
+
+A stream proves the station alive whoever publishes it, so an owner whose own
+program has died keeps the conn while its joystick lives: someone may still be
+steering. Not the vessel's own telemetry, which never goes silent; a mapping
+to it is refused.
 
 A token names its producer, which may be shorter than the caller's
 `source_id`: `roc-gbg/console` covers `roc-gbg/console/2`. Any prefix of the
@@ -1140,7 +1146,7 @@ wrote the cut outputs. The source speaks when there is something to say, so
 it has no silence to judge and `stop_on_silence` does not apply.
 
 While latched, every act from the bus is refused. The owner stays the owner:
-its disconnected streams still count as its heartbeat. RC can still take the
+its disconnected streams still count as its heartbeat, until the reset. RC can still take the
 conn, as it does not arrive over the bus, but cannot arm.
 
 An RC kill is not reported as a Keelson stop, since the bus could not reset

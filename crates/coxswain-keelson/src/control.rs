@@ -16,7 +16,7 @@ use crate::command::Event;
 use crate::convert::open;
 use crate::emergency_stop::EmergencyCall;
 use crate::error::{Error, or_abort};
-use crate::keys;
+use crate::keys::{self, COXSWAIN};
 use crate::proto::keelson::TimestampedFloat;
 use crate::proto::keelson::interfaces::control_ownership::{
     AllowTakeover, CancelRequest, DeclineRequest, ReleaseControl, RequestControl, TakeControl,
@@ -248,6 +248,13 @@ impl Mapping {
             if !exact(entity) || !exact(&axis.source_id) || !exact(&axis.subject) {
                 return Err(format!(
                     "axis {}: name one exact stream, without wildcards",
+                    name.as_str()
+                ));
+            }
+            // Never silent, so an owner steering by it would never be lost.
+            if entity == vessel_id && axis.source_id.split('/').next() == Some(COXSWAIN) {
+                return Err(format!(
+                    "axis {}: the vessel does not steer by its own telemetry",
                     name.as_str()
                 ));
             }
@@ -522,6 +529,8 @@ mod tests {
             ("steering", axis("", "s", "p/")),
             ("steering", axis("", "s", "p/@target/x")),
             ("steering", axis("", "s/t", "p")),
+            ("steering", axis("", "s", "coxswain")),
+            ("steering", axis("vessel", "s", "coxswain/gnss")),
         ] {
             assert!(parse(name, bad.clone()).is_err(), "{name} {bad:?}");
         }

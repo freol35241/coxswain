@@ -111,3 +111,57 @@ fn presence_follows_the_stations_token() {
     }
     panic!("history not seen");
 }
+
+/// Stations are other processes: two with one token are present until both
+/// have gone, and one that comes back is present again.
+#[test]
+fn presence_across_sessions() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let endpoint = format!("[\"tcp/127.0.0.1:{port}\"]");
+    let open = |key: &str| {
+        let mut config = zenoh::Config::default();
+        for off in ["scouting/multicast/enabled", "scouting/gossip/enabled"] {
+            config.insert_json5(off, "false").unwrap();
+        }
+        // Nothing but the link named here: a peer otherwise listens on a port
+        // of its own.
+        config.insert_json5("listen/endpoints", "[]").unwrap();
+        config.insert_json5(key, &endpoint).unwrap();
+        zenoh::open(config).wait().unwrap()
+    };
+    let vessel = open("listen/endpoints");
+    let caller = Caller::parse("roc/console").unwrap();
+    let presence = Presence::watch(&vessel, BASE_PATH, std::slice::from_ref(&caller)).unwrap();
+    let wait = |live: bool| {
+        for _ in 0..200 {
+            if presence.is_live(&caller) == live {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("never {live}");
+    };
+    let station = || {
+        let session = open("connect/endpoints");
+        let client =
+            StationClient::new(session.clone(), BASE_PATH, ENTITY, caller.clone()).unwrap();
+        (session, client)
+    };
+    assert!(!presence.is_live(&caller));
+    let first = station();
+    wait(true);
+    let second = station();
+    // Long enough for the second token to have arrived.
+    std::thread::sleep(Duration::from_millis(500));
+    first.0.close().wait().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(presence.is_live(&caller), "one of two left");
+    second.0.close().wait().unwrap();
+    wait(false);
+    let _third = station();
+    wait(true);
+}

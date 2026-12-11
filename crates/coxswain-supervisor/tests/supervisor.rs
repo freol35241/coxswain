@@ -2179,3 +2179,26 @@ fn orders_ended_counts_every_ending() {
     sup.release_conn(AUTONOMY).unwrap();
     assert!(ended(&sup), "release");
 }
+
+/// A stream from before a stop is no sign of life after it.
+#[test]
+fn a_disconnected_stream_proves_nothing() {
+    let mut sup = steering();
+    sup.stop_report(StopSource::External, true, ts(1));
+    sup.sample(AUTONOMY, Axis::Surge, 10.0, ts(900));
+    sup.stop_report(StopSource::External, false, ts(900));
+    sup.order(AUTONOMY, cruise()).unwrap();
+    sup.sample(AUTONOMY, Axis::Surge, 10.0, ts(1_500));
+    assert_eq!(
+        quiet_tick(&mut sup, 900 + HB_MS).conn,
+        ConnState::Held(AUTONOMY)
+    );
+    assert_eq!(quiet_tick(&mut sup, 901 + HB_MS).conn, ConnState::Unheld);
+}
+
+#[test]
+fn disconnecting_is_not_a_heartbeat() {
+    let mut sup = cruising();
+    sup.connect(AUTONOMY, Axes::NONE, ts(900)).unwrap();
+    assert_eq!(quiet_tick(&mut sup, HB_MS + 1).conn, ConnState::Unheld);
+}

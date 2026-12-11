@@ -366,8 +366,8 @@ impl Supervisor {
     /// alone prove the holder alive: `heartbeat` does not.
     pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
         self.may_steer(id)?;
-        if let Some(c) = self.claimant_mut(id) {
-            c.last_heartbeat = Some(now);
+        if axes != Axes::NONE {
+            let _ = self.heartbeat(id, now);
         }
         self.connect_axes(axes, true, now);
         Ok(())
@@ -378,13 +378,17 @@ impl Supervisor {
         self.conn == ConnState::Held(id) && matches!(self.helm, Helm::Streams(_))
     }
 
-    /// One sample of a claimant's stream. A heartbeat from anyone; it steers
-    /// only where the holder connected it. A non-finite one is no sample.
+    /// One sample of a claimant's stream. It steers only where the holder
+    /// connected it. It is a heartbeat there too, and under a stop, which ends
+    /// the connection and not the holder; a stream left over from before the
+    /// stop proves nothing once that is released. A non-finite one is no sample.
     pub fn sample(&mut self, id: ClaimantId, axis: Axis, value: f64, now: Timestamp) {
         if !value.is_finite() {
             return;
         }
-        let _ = self.heartbeat(id, now);
+        if self.stopped() || self.connected(id) {
+            let _ = self.heartbeat(id, now);
+        }
         if self.conn == ConnState::Held(id)
             && let Helm::Streams(streams) = &mut self.helm
         {

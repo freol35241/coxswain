@@ -298,13 +298,14 @@ fn a_free_vessel_goes_to_the_first_declared_caller_to_ask() {
     // Strangers and malformed calls leave no trace.
     assert!(rig.events().is_empty());
     // Orders only, and nothing to show the station alive.
-    let got = rig.call(move || raw_request(s, Some("roc/a"), "x", "motion", None));
+    let got = rig.call(move || raw_request(s, Some("roc/a"), "y", "motion", None));
     assert_eq!(got.unwrap_err(), Code::InvalidState);
     assert_eq!(rig.kinds(), [Kind::Refused]);
     assert_eq!(rig.owner(), None);
 
     let a = rig.client("roc/a");
     rig.seen(&a);
+    // The same call again: what refused it has passed.
     let got = rig.call(move || raw_request(s, Some("roc/a"), "y", "motion", None));
     let owner = got.unwrap().owner.unwrap();
     assert_eq!((&*owner.caller, &*owner.operator), ("roc/a", "carl"));
@@ -508,6 +509,11 @@ fn a_repeated_call_changes_nothing() {
     let second = rig.call(move || raw_request(s, Some("roc/a"), "same", "motion", None));
     assert_eq!(first.unwrap(), second.unwrap());
     assert!(rig.events().is_empty());
+    // Not even when it has been undone since; the answer says how things are.
+    rig.call(|| a.release_control(None)).unwrap();
+    let third = rig.call(move || raw_request(s, Some("roc/a"), "same", "motion", None));
+    assert_eq!(third.unwrap().owner, None);
+    rig.give(&a);
     // Another caller's is another call.
     let b = rig.client("roc/b");
     rig.seen(&b);
@@ -958,4 +964,108 @@ fn bad_mappings_change_nothing() {
         code(rig.call(|| a.set_mapping(throttle()))),
         Code::Unsupported
     );
+}
+
+/// A joystick that outlives its station cannot keep it in control once a stop
+/// has disconnected it.
+#[test]
+fn a_stop_leaves_no_stream_keeping_a_dead_station() {
+    let mut rig = Rig::new();
+    let session = rig.session.clone();
+    let s = &session;
+    rig.call(move || raw_request(s, Some("roc/a"), "x", "motion", Some(throttle())))
+        .unwrap();
+    rig.core.stop_report(StopSource::External, true, ts(0));
+    rig.core.stop_report(StopSource::External, false, ts(0));
+    rig.control
+        .after(Trigger::Stop, &rig.core, SystemTime::now());
+    // Another process, publishing on.
+    let joystick = keelson_sample(50.0);
+    for ms in [400, 800, 1_200] {
+        rig.now_ms = ms;
+        session
+            .put("cox_test/@v0/roc/pubsub/joystick_y_pct/a", joystick.clone())
+            .wait()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        rig.tick(ms);
+    }
+    assert_eq!(rig.core.conn(), ConnState::Unheld);
+}
+
+fn keelson_sample(percent: f32) -> Vec<u8> {
+    use coxswain_keelson::proto::{core::Envelope, keelson::TimestampedFloat};
+    Envelope {
+        enclosed_at: Some(coxswain_keelson::wall_to_proto(SystemTime::now())),
+        payload: TimestampedFloat {
+            value: percent,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    }
+    .encode_to_vec()
+}
+
+/// What a deflection demands, on an armed vessel: percent of `[helm]`, the
+/// throttle as surge and the steering as yaw.
+#[test]
+fn deflections_demand_their_share_of_full_helm() {
+    use coxswain_contract::{GeoPoint, Measurement, MeasurementKind, SensorId};
+    let mut rig = Rig::new();
+    let measure = |sensor, kind| Measurement {
+        sensor: SensorId(sensor),
+        t: ts(0),
+        kind,
+    };
+    rig.core
+        .ingest(&measure(
+            0,
+            MeasurementKind::GnssPosition {
+                position: GeoPoint {
+                    lat_rad: 57.6747_f64.to_radians(),
+                    lon_rad: 11.9058_f64.to_radians(),
+                },
+                std_m: 1.0,
+            },
+        ))
+        .unwrap();
+    rig.core
+        .ingest(&measure(
+            3,
+            MeasurementKind::Heading {
+                heading_rad: 0.0,
+                std_rad: 0.01,
+            },
+        ))
+        .unwrap();
+    rig.tick(0);
+    let a = rig.client("roc/a");
+    let mut both = throttle();
+    both.axes.insert(
+        "steering".into(),
+        ControlAxis {
+            subject: "joystick_x_pct".into(),
+            invert: true,
+            ..both.axes["throttle"].clone()
+        },
+    );
+    rig.call(|| a.request_control(Some(both))).unwrap();
+    let armed = rig.call(|| a.arm(true)).unwrap();
+    assert_eq!(armed.result(), CommandResult::Accepted, "{}", armed.detail);
+    let expected = Setpoint::DirectEffort(coxswain_contract::ForceDemand {
+        surge_n: 50.0,
+        sway_n: 0.0,
+        yaw_nm: -10.0,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        a.publish_percent("joystick_y_pct", 50.0).unwrap();
+        a.publish_percent("joystick_x_pct", 20.0).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let d = rig.tick(0).directive;
+        if d.setpoint == expected {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{d:?}");
+    }
 }

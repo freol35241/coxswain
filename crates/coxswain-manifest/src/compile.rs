@@ -109,6 +109,9 @@ pub enum ValidateError {
     },
     /// Callers are declared and none may clear an emergency stop (D-041).
     NobodyMayReset,
+    /// Autonomy holds the conn at boot under no caller: nobody could give it
+    /// up for it, and it is never lost (D-041).
+    BootHolderHasNoCaller,
     /// `[helm]` maxima must be strictly positive and finite.
     HelmMaximumNotPositive {
         field: &'static str,
@@ -382,6 +385,11 @@ impl std::fmt::Display for ValidateError {
                 f,
                 "claimants declare a caller but none has may_reset, so nobody could clear an \
                  emergency stop"
+            ),
+            Self::BootHolderHasNoCaller => write!(
+                f,
+                "conn_grant_default is \"autonomy\" and other claimants have a caller, so claimant \
+                 0 needs one too: nobody could ask it for the conn"
             ),
             Self::HelmMaximumNotPositive { field } => {
                 write!(f, "helm.{field} must be strictly positive and finite")
@@ -1301,6 +1309,12 @@ fn stations(m: &ManifestToml) -> Result<BoundedList<StationEntry, 8>, ValidateEr
     }
     if !stations.is_empty() && !stations.iter().any(|s| s.may_reset) {
         return Err(ValidateError::NobodyMayReset);
+    }
+    if !stations.is_empty()
+        && matches!(m.supervisor.conn_grant_default, ConnGrantToml::Autonomy)
+        && !stations.iter().any(|s| ClaimantId(s.id) == AUTONOMY)
+    {
+        return Err(ValidateError::BootHolderHasNoCaller);
     }
     Ok(stations)
 }
