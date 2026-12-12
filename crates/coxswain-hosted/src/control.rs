@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::time::SystemTime;
 
 use coxswain_contract::{
-    AUTONOMY, BoundedList, ClaimantId, ConnState, GeoPoint, Setpoint, Timestamp,
+    AUTONOMY, ArmingState, BoundedList, ClaimantId, ConnState, GeoPoint, Setpoint, Timestamp,
 };
 use coxswain_keelson::proto::keelson::control_ownership_event::Kind;
 use coxswain_keelson::proto::keelson::control_ownership_state::{self, Axis as AxisState};
@@ -867,6 +867,11 @@ impl Control {
         let Some(route) = &self.route else {
             return refuse(Code::InvalidState, "no route");
         };
+        // Started on a disarmed vessel, a route would set off on arming, from
+        // wherever she was when it was started.
+        if core.arming() != ArmingState::Armed {
+            return refuse(Code::InvalidState, "arm first");
+        }
         let Some(run) = route.start(seq, self.here()?) else {
             return refuse(Code::InvalidArgument, "no waypoint from there on");
         };

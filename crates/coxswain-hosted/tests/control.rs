@@ -1147,9 +1147,10 @@ fn a_route_starts_only_when_told() {
         .call(|| b.call("vehicle_mission/v1", "download_mission", &()))
         .unwrap();
     assert_eq!(got, first);
-    // Where from?
+    // Disarmed, and nowhere yet.
     assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
     rig.locate();
+    rig.call(|| a.arm(true)).unwrap();
     let started = rig.call(|| a.start_mission(0)).unwrap();
     assert_eq!(started.seq_actual, 1);
     assert_eq!(path_of(&rig), Some((3, 1.0)));
@@ -1209,6 +1210,24 @@ fn a_route_starts_only_when_told() {
     assert_eq!(rig.core.standing_order(), order);
 }
 
+/// A route starts on an armed vessel only, so it starts where she is when
+/// it starts, and arming does not set her off on one.
+#[test]
+fn a_route_starts_only_when_armed() {
+    let mut rig = Rig::new();
+    let a = rig.client("roc/a");
+    rig.give(&a);
+    rig.locate();
+    let m = &mission(&[speed(1.0), at(50.0, 0.0)]);
+    rig.call(|| a.upload_mission(m)).unwrap();
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    assert_eq!(rig.core.standing_order(), None);
+    rig.call(|| a.arm(true)).unwrap();
+    assert_eq!(rig.core.standing_order(), None, "arming starts nothing");
+    rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(path_of(&rig), Some((2, 1.0)));
+}
+
 /// Without a speed of its own a route takes the cruise speed, and it needs
 /// one.
 #[test]
@@ -1217,6 +1236,7 @@ fn a_route_needs_a_speed() {
     let a = rig.client("roc/a");
     rig.give(&a);
     rig.locate();
+    rig.call(|| a.arm(true)).unwrap();
     let m = &mission(&[at(50.0, 0.0)]);
     rig.call(|| a.upload_mission(m)).unwrap();
     assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
@@ -1234,6 +1254,7 @@ fn zero_is_no_speed_to_go_anywhere() {
     let a = rig.client("roc/a");
     rig.give(&a);
     rig.locate();
+    rig.call(|| a.arm(true)).unwrap();
     let m = &mission(&[at(50.0, 0.0)]);
     rig.call(|| a.upload_mission(m)).unwrap();
 
@@ -1279,12 +1300,17 @@ fn a_stopped_route_stays_stopped_and_stored() {
     let a = rig.client("roc/a");
     rig.give(&a);
     rig.locate();
+    rig.call(|| a.arm(true)).unwrap();
     let m = &mission(&[speed(1.0), at(50.0, 0.0)]);
     rig.call(|| a.upload_mission(m)).unwrap();
     rig.call(|| a.start_mission(0)).unwrap();
     rig.core.stop_report(StopSource::Rc, true, ts(0));
     rig.core.stop_report(StopSource::Rc, false, ts(0));
     assert_eq!(rig.core.standing_order(), None);
+    // A stop disarms; the route waits for arming again.
+    assert_eq!(rig.core.arming(), coxswain_contract::ArmingState::Disarmed);
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.call(|| a.arm(true)).unwrap();
     rig.call(|| a.start_mission(0)).unwrap();
     assert_eq!(path_of(&rig), Some((2, 1.0)));
 }

@@ -1170,8 +1170,9 @@ RC belongs with RC arming (TASKS).
   approached at guidance's own speed and held. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
 - `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
-  `set_current_waypoint` starts it, or resumes it, at that item. It never
-  starts by itself. Up to 15 waypoints, after at most one speed: the first leg
+  `set_current_waypoint` starts it, or resumes it, at that item, on an armed
+  vessel only. It never starts by itself, arming included: started disarmed,
+  it would set off on arming from wherever she was when it was started. Up to 15 waypoints, after at most one speed: the first leg
   starts where the vessel is. Any other step, hold time, radius or altitude is
   refused by name. A stored route survives a change of owner, not a restart,
   and uploading leaves a running one alone. `current_mission_item` is
@@ -1192,6 +1193,10 @@ removed; missions.
 
 ## Open questions (not yet decided)
 
+- Whether any order given while disarmed should take effect on arming. A
+  heading, speed or target set disarmed sets her off when she is armed; a
+  route may not be started disarmed (D-041). One rule for all orders, either
+  way, would replace the exception.
 - Fusion priority list vs explicit per-sensor noise parameters in the manifest
   (deferred to the estimator per D-022)
 - Dual-antenna GNSS heading (sensor pairing concept in the schema)
