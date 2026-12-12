@@ -1166,7 +1166,8 @@ RC belongs with RC arming (TASKS).
 - `vehicle_control/v1`: axes `steering` and `throttle`, as `DirectEffort`.
 - `vehicle_navigation/v1`: position target, cruise speed over ground, heading
   order. The speed is part of an order and ends when one would; a heading
-  without one is held at rest. A course over ground, a speed through water, a turn rate or radius
+  without one is held at rest. A target at zero speed, or without one, is
+  approached at guidance's own speed and held. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
 - `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
   `set_current_waypoint` starts it, or resumes it, at that item. It never
@@ -1174,7 +1175,8 @@ RC belongs with RC arming (TASKS).
   starts where the vessel is. Any other step, hold time, radius or altitude is
   refused by name. A stored route survives a change of owner, not a restart,
   and uploading leaves a running one alone. `current_mission_item` is
-  published while one runs.
+  published while one runs. A route needs a speed above zero: zero does
+  not start one, and a running one is not slowed to it.
 
   Rejected: starting on `set_mode("AUTO")`, as ArduPilot does, since Coxswain
   has no modes; and on upload, since an armed vessel would drive off.

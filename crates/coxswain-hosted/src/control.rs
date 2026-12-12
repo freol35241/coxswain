@@ -752,10 +752,19 @@ impl Control {
                 heading_rad,
                 speed_mps: new,
             }),
-            Some(Setpoint::FollowPath { path, .. }) => Some(Setpoint::FollowPath {
+            Some(Setpoint::FollowPath { path, .. }) if new > 0.0 => Some(Setpoint::FollowPath {
                 path,
                 speed_mps: new,
             }),
+            // A route is not slowed to a halt: it would stand still and be
+            // reported running. A target's path becomes a hold at it.
+            Some(Setpoint::FollowPath { .. }) if self.running(core).is_some() => {
+                return refuse(Code::InvalidArgument, "a route needs a speed above zero");
+            }
+            Some(Setpoint::FollowPath { path, .. }) => {
+                let target = *path.as_slice().last().expect("a path has points");
+                Some(self.to_target(target, None)?)
+            }
             Some(Setpoint::StationKeep { position }) => Some(self.to_target(position, Some(new))?),
             _ => None,
         };
@@ -809,9 +818,10 @@ impl Control {
         order(core, id, sp)
     }
 
-    /// To a position and hold there: at `speed`, or at guidance's own.
+    /// To a position and hold there: at `speed`, or at guidance's own when
+    /// there is none or it is zero.
     fn to_target(&self, position: GeoPoint, speed: Option<f64>) -> Result<Setpoint, Refusal> {
-        let Some(speed_mps) = speed else {
+        let Some(speed_mps) = speed.filter(|s| *s > 0.0) else {
             return Ok(Setpoint::StationKeep { position });
         };
         // A path of one point is a station-keep: its speed would be ignored.
@@ -882,8 +892,8 @@ impl Control {
             .map(|(speed, _)| speed)
     }
 
-    /// The speed a new heading keeps: the cruise speed, or that of the order
-    /// in force.
+    /// The speed a new heading or route keeps: the cruise speed, or that of
+    /// the order in force. None at rest, so a route never starts on zero.
     fn speed_in_force(&self, core: &Core) -> Option<f64> {
         match core.standing_order() {
             Some(
@@ -891,6 +901,7 @@ impl Control {
             ) => Some(speed_mps),
             _ => self.cruise(core),
         }
+        .filter(|s| *s > 0.0)
     }
 
     // ----------------------------------------------------------- streams

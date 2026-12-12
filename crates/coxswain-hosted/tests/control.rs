@@ -1225,6 +1225,54 @@ fn a_route_needs_a_speed() {
     assert_eq!(path_of(&rig), Some((2, 1.5)));
 }
 
+/// A speed of zero is no speed for anything that goes somewhere: a route
+/// does not start on it, a target is approached at guidance's own speed,
+/// and a route in force is not slowed to it.
+#[test]
+fn zero_is_no_speed_to_go_anywhere() {
+    let mut rig = Rig::new();
+    let a = rig.client("roc/a");
+    rig.give(&a);
+    rig.locate();
+    let m = &mission(&[at(50.0, 0.0)]);
+    rig.call(|| a.upload_mission(m)).unwrap();
+
+    // Steering alone leaves a heading at rest in force.
+    rig.call(|| a.set_heading(10.0)).unwrap();
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.call(|| a.set_cruise_speed(0.0)).unwrap();
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+
+    let p = LocalFrame::new(home()).to_geo(40.0, 0.0);
+    let target = |speed: Option<f32>| nav::NavigationTarget {
+        latitude: p.lat_rad.to_degrees(),
+        longitude: p.lon_rad.to_degrees(),
+        ground_speed_mps: speed,
+        ..Default::default()
+    };
+    let hold = Some(Setpoint::StationKeep { position: p });
+    let t = &target(Some(0.0));
+    let _: nav::NavigationTargetResponse = rig
+        .call(|| a.call("vehicle_navigation/v1", "set_navigation_target", t))
+        .unwrap();
+    assert_eq!(rig.core.standing_order(), hold);
+    let t = &target(Some(1.0));
+    let _: nav::NavigationTargetResponse = rig
+        .call(|| a.call("vehicle_navigation/v1", "set_navigation_target", t))
+        .unwrap();
+    assert!(path_of(&rig).is_some());
+    rig.call(|| a.set_cruise_speed(0.0)).unwrap();
+    assert_eq!(rig.core.standing_order(), hold);
+
+    rig.call(|| a.set_cruise_speed(1.0)).unwrap();
+    rig.call(|| a.start_mission(0)).unwrap();
+    assert_eq!(
+        code(rig.call(|| a.set_cruise_speed(0.0))),
+        Code::InvalidArgument
+    );
+    assert_eq!(path_of(&rig), Some((2, 1.0)));
+}
+
 #[test]
 fn a_stopped_route_stays_stopped_and_stored() {
     let mut rig = Rig::new();
