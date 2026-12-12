@@ -16,8 +16,8 @@
 use core::f64::consts::PI;
 
 use coxswain_contract::{
-    ActuationCapability, BoundedList, ForceDemand, GeoPoint, GuidanceReference, ModelParams,
-    Setpoint, Timestamp, VesselConfig, VesselState,
+    ActuationCapability, BoundedList, ForceDemand, Fossen3DofParams, GeoPoint, GuidanceReference,
+    ModelParams, Setpoint, Timestamp, VesselConfig, VesselState,
 };
 use coxswain_model::LocalFrame;
 
@@ -99,11 +99,67 @@ const ZERO_DEMAND: ForceDemand = ForceDemand {
 #[derive(Copy, Clone, Debug)]
 struct Gains {
     kp_psi: f64,
+    /// The yaw damping the heading loop is designed to have: under Fossen,
+    /// the controller supplies what the hull does not (`SwayYaw`).
     kd_psi: f64,
+    /// The hull's sway-yaw dynamics on a straight run; None under the
+    /// fallback, which knows no hull, so kd_psi is the gain itself.
+    sway_yaw: Option<SwayYaw>,
     kp_u: f64,
     /// Surge feedforward per m/s of speed reference; -x_u under Fossen,
     /// zero under the fallback.
     ff_u: f64,
+}
+
+/// The model's sway-yaw block linearized about a straight run at surge u,
+/// the same terms coxswain-model integrates (D-042): N(u) [v r]' with
+///   N_vv = d_v - u+ Y_uv          N_vr = m_u u - u+ Y_ur
+///   N_rv = (m_v - m_u) u - u+ N_uv  N_rr = d_r + m_s u - u+ N_ur
+/// where u+ = max(u, 0), m_s the symmetrized sway-yaw inertia, and the
+/// m_u, m_v, m_s terms the Coriolis part (the Munk moment is N_rv's).
+#[derive(Copy, Clone, Debug)]
+struct SwayYaw {
+    d_v: f64,
+    d_r: f64,
+    m_u: f64,
+    m_v: f64,
+    m_s: f64,
+    y_uv: f64,
+    y_ur: f64,
+    n_uv: f64,
+    n_ur: f64,
+}
+
+impl SwayYaw {
+    fn new(p: &Fossen3DofParams) -> Self {
+        Self {
+            d_v: -p.y_v,
+            d_r: -p.n_r,
+            m_u: p.mass_kg - p.x_udot,
+            m_v: p.mass_kg - p.y_vdot,
+            m_s: p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot),
+            y_uv: p.y_uv,
+            y_ur: p.y_ur,
+            n_uv: p.n_uv,
+            n_ur: p.n_ur,
+        }
+    }
+
+    /// The hull's own yaw damping at surge u once sway has settled: N_rr,
+    /// less what sway takes away (the Schur complement of the block).
+    /// Negative where the hull is unstable on a straight course.
+    fn yaw_damping(&self, u: f64) -> f64 {
+        let a = u.max(0.0);
+        let n_vv = self.d_v - a * self.y_uv;
+        let n_vr = self.m_u * u - a * self.y_ur;
+        let n_rv = (self.m_v - self.m_u) * u - a * self.n_uv;
+        let n_rr = self.d_r + self.m_s * u - a * self.n_ur;
+        if n_vv > 0.0 {
+            n_rr - n_rv * n_vr / n_vv
+        } else {
+            n_rr
+        }
+    }
 }
 
 pub struct Guidance {
@@ -139,15 +195,19 @@ impl Guidance {
     pub fn new(config: &VesselConfig, capability: ActuationCapability) -> Self {
         let gains = match config.estimator.model {
             ModelParams::Fossen3Dof(p) => {
-                // Yaw loop N = kp e - kd r on I r_dot = N + N_r r with
-                // I = Izz - N_rdot: wn = sqrt(kp / I) gives kp = I wn^2, and
-                // 2 zeta wn I = kd (plus damping) gives kd = 2 zeta wn I.
-                // The plant's own N_r is deliberately not credited: at
-                // cruise speed the sway-yaw Coriolis coupling
-                // (m_v - m_u) u v acts as anti-damping of comparable size
-                // (crediting N_r gave 21 % overshoot on the closed-loop
-                // heading step), so N_r stays as margin against it.
-                let i_r = p.izz_kg_m2 - p.n_rdot;
+                // Yaw loop N = kp e - kd r on I r_dot = N - d(u) r, with I
+                // the yaw inertia once sway follows (the Schur complement
+                // of M's sway-yaw block) and d(u) the hull's own yaw
+                // damping at that speed (`SwayYaw`): wn = sqrt(kp / I)
+                // gives kp = I wn^2, and 2 zeta wn I = kd + d(u) gives the
+                // damping to supply. Where the Munk moment wins, d(u) is
+                // negative and the controller makes up for it, from the
+                // gyro: feeding the sway estimate forward held no better
+                // than 2.5 degrees, as it carries heading-estimate error
+                // (diary 2026-12-12).
+                let m_v = p.mass_kg - p.y_vdot;
+                let coupling = (p.mass_kg * p.x_g_m - p.y_rdot) * (p.mass_kg * p.x_g_m - p.n_vdot);
+                let i_r = p.izz_kg_m2 - p.n_rdot - coupling / m_v;
                 let kp_psi = i_r * WN_PSI_RADPS * WN_PSI_RADPS;
                 let kd_psi = 2.0 * ZETA_PSI * WN_PSI_RADPS * i_r;
                 // Surge loop with ff = -X_u u_ref cancelling steady damping:
@@ -157,6 +217,7 @@ impl Guidance {
                 Gains {
                     kp_psi,
                     kd_psi,
+                    sway_yaw: Some(SwayYaw::new(&p)),
                     kp_u,
                     ff_u: -p.x_u,
                 }
@@ -164,6 +225,7 @@ impl Guidance {
             ModelParams::ConstantVelocity => Gains {
                 kp_psi: FALLBACK_KP_PSI,
                 kd_psi: FALLBACK_KD_PSI,
+                sway_yaw: None,
                 kp_u: FALLBACK_KP_U,
                 ff_u: 0.0,
             },
@@ -279,8 +341,18 @@ impl Guidance {
     /// on the yaw rate's error from the reference's own rate (D-039).
     fn yaw_demand_at_rate(&mut self, psi_ref: f64, rate_ref: f64, state: &VesselState) -> f64 {
         self.reference.heading_rad = Some(wrap_pi(psi_ref));
+        let kd = self.kd_psi_at(state.velocity.surge_mps);
         self.gains.kp_psi * wrap_pi(psi_ref - state.pose.heading_rad)
-            - self.gains.kd_psi * (state.velocity.yaw_rate_radps - rate_ref)
+            - kd * (state.velocity.yaw_rate_radps - rate_ref)
+    }
+
+    /// The yaw damping to supply at surge u: the design damping less what
+    /// the hull has of its own, never negative (see `new`).
+    fn kd_psi_at(&self, u: f64) -> f64 {
+        match &self.gains.sway_yaw {
+            Some(hull) => (self.gains.kd_psi - hull.yaw_damping(u)).max(0.0),
+            None => self.gains.kd_psi,
+        }
     }
 
     /// P on speed error plus damping-balance feedforward (see `new`).
@@ -461,13 +533,20 @@ mod tests {
     fn example() -> Fossen3DofParams {
         Fossen3DofParams {
             mass_kg: 210.0,
-            izz_kg_m2: 95.0,
+            izz_kg_m2: 118.1,
             x_udot: -18.0,
-            y_vdot: -140.0,
-            n_rdot: -80.0,
+            y_vdot: -72.8,
+            n_rdot: -2.9,
             x_u: -35.0,
-            y_v: -220.0,
-            n_r: -110.0,
+            y_v: -46.1,
+            n_r: -19.5,
+            x_g_m: 0.0,
+            y_rdot: -18.5,
+            n_vdot: -36.5,
+            y_uv: -80.2,
+            y_ur: 46.3,
+            n_uv: -12.6,
+            n_ur: -82.7,
         }
     }
 
@@ -557,7 +636,7 @@ mod tests {
         };
         let d = g.tick(&sp, &state(-170_f64.to_radians(), 0.0, 0.0));
         // Short way from -170 to +170 deg is -20 deg, a turn to port.
-        let expected = FALLBACK_KP_PSI * (-20_f64).to_radians();
+        let expected = g.gains.kp_psi * (-20_f64).to_radians();
         assert!((d.yaw_nm - expected).abs() < 1e-9, "yaw {}", d.yaw_nm);
     }
 
@@ -627,6 +706,29 @@ mod tests {
         }
     }
 
+    /// Guidance writes the sway-yaw block out by hand (D-020 keeps the model
+    /// to its two consumers); it must be the block the model integrates.
+    #[test]
+    fn hull_yaw_damping_is_the_models() {
+        let p = example();
+        let model = coxswain_model::Fossen3Dof::new(&p).unwrap();
+        let hull = SwayYaw::new(&p);
+        let m_vr = p.mass_kg * p.x_g_m - p.y_rdot;
+        let m_rv = p.mass_kg * p.x_g_m - p.n_vdot;
+        let (m_v, m_r) = (p.mass_kg - p.y_vdot, p.izz_kg_m2 - p.n_rdot);
+        for u in [-1.5, 0.5, 1.0, 2.0, 3.0] {
+            // N = -M J on the sway-yaw block.
+            let j = model.jacobian_nu(nalgebra::Vector3::new(u, 0.0, 0.0));
+            let n = |i: usize, k: usize| {
+                let row = if i == 1 { [m_v, m_vr] } else { [m_rv, m_r] };
+                -(row[0] * j[(1, k)] + row[1] * j[(2, k)])
+            };
+            let expected = n(2, 2) - n(2, 1) * n(1, 2) / n(1, 1);
+            let got = hull.yaw_damping(u);
+            assert!((got - expected).abs() < 1e-9, "u {u}: {got} vs {expected}");
+        }
+    }
+
     // D-039: the reference starts at the heading and advances at the rate,
     // and the damping term is relative to the rate.
     #[test]
@@ -639,7 +741,7 @@ mod tests {
         assert_eq!(r.surge_mps, Some(1.0));
         // Zero heading error, so the whole demand is the rate term.
         assert!(
-            (d.yaw_nm - g.gains.kd_psi * 0.1).abs() < 1e-9,
+            (d.yaw_nm - g.kd_psi_at(0.0) * 0.1).abs() < 1e-9,
             "{}",
             d.yaw_nm
         );

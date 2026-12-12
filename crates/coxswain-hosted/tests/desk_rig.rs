@@ -145,13 +145,20 @@ const BRING_UP: Duration = Duration::from_secs(30);
 fn fossen_params() -> coxswain_contract::Fossen3DofParams {
     coxswain_contract::Fossen3DofParams {
         mass_kg: 210.0,
-        izz_kg_m2: 95.0,
+        izz_kg_m2: 118.1,
         x_udot: -18.0,
-        y_vdot: -140.0,
-        n_rdot: -80.0,
+        y_vdot: -72.8,
+        n_rdot: -2.9,
         x_u: -35.0,
-        y_v: -220.0,
-        n_r: -110.0,
+        y_v: -46.1,
+        n_r: -19.5,
+        x_g_m: 0.0,
+        y_rdot: -18.5,
+        n_vdot: -36.5,
+        y_uv: -80.2,
+        y_ur: 46.3,
+        n_uv: -12.6,
+        n_ur: -82.7,
     }
 }
 
@@ -176,7 +183,7 @@ fn origin() -> GeoPoint {
 /// self-documenting without inventing a second indirection just for tests.
 const MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 11
+schema_version = 12
 vessel_id      = "cx-desk-rig-01"
 name           = "Desk Rig"
 revision       = 1
@@ -293,14 +300,23 @@ gnss    = ["gnss_main"]
 heading = ["heading_main"]
 
 [estimator.params]
+# The example hull is invented: L 3.0 m, B 1.2 m, T 0.15 m. Sway-yaw added
+# mass and lift from Clarke et al. (1983) less their Coriolis part, damping
+# at rest from cross-flow drag at 0.2 m/s and 0.1 rad/s, Cd 1 (D-042).
 mass_kg   = 210.0
-izz_kg_m2 = 95.0
-x_udot    = -18.0
-y_vdot    = -140.0
-n_rdot    = -80.0
-x_u       = -35.0
-y_v       = -220.0
-n_r       = -110.0
+izz_kg_m2 = 118.1
+x_udot    = -18.0     # added mass
+y_vdot    = -72.8
+n_rdot    = -2.9
+y_rdot    = -18.5     # sway-yaw added mass (D-042)
+n_vdot    = -36.5
+x_u       = -35.0     # linear damping at rest
+y_v       = -46.1
+n_r       = -19.5
+y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)
+y_ur      = 46.3
+n_uv      = -12.6
+n_ur      = -82.7
 
 [supervisor]
 claimant_heartbeat_ms      = 1000
@@ -335,7 +351,7 @@ fn build_blob() -> (Vec<u8>, String) {
 /// (this scenario only needs teleop's DirectEffort path).
 const RUDDERBOAT_MANIFEST_TEMPLATE: &str = r#"
 [manifest]
-schema_version = 11
+schema_version = 12
 vessel_id      = "cx-desk-rig-rudderboat-01"
 name           = "Desk Rig Rudderboat"
 revision       = 1

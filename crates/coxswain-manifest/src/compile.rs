@@ -66,7 +66,7 @@ const CRSF_BAUD_DEFAULT: u32 = 420_000;
 /// this (D-025).
 const RC_CHANNEL_COUNT: u16 = 16;
 
-/// Exactly the fields `estimator.params` must carry for `fossen_3dof`.
+/// The fields `estimator.params` must carry for `fossen_3dof`.
 const FOSSEN_FIELDS: [&str; 8] = [
     "mass_kg",
     "izz_kg_m2",
@@ -77,6 +77,11 @@ const FOSSEN_FIELDS: [&str; 8] = [
     "y_v",
     "n_r",
 ];
+
+/// The fields it may carry besides (D-042); absent is zero, the model
+/// without them.
+const FOSSEN_OPTIONAL_FIELDS: [&str; 7] =
+    ["x_g_m", "y_rdot", "n_vdot", "y_uv", "y_ur", "n_uv", "n_ur"];
 
 #[derive(Debug, PartialEq)]
 pub enum ValidateError {
@@ -1342,18 +1347,16 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                 });
             };
             for key in table.keys() {
-                if !FOSSEN_FIELDS.contains(&key.as_str()) {
+                if !FOSSEN_FIELDS.contains(&key.as_str())
+                    && !FOSSEN_OPTIONAL_FIELDS.contains(&key.as_str())
+                {
                     return Err(ValidateError::ParamsShape {
                         model: "fossen_3dof",
                         detail: format!("unexpected field {key:?}"),
                     });
                 }
             }
-            let get = |key: &'static str| -> Result<f64, ValidateError> {
-                let value = table.get(key).ok_or_else(|| ValidateError::ParamsShape {
-                    model: "fossen_3dof",
-                    detail: format!("missing field {key:?}"),
-                })?;
+            let number = |key: &'static str, value: &toml::Value| -> Result<f64, ValidateError> {
                 match value {
                     toml::Value::Float(v) => Ok(*v),
                     toml::Value::Integer(v) => Ok(*v as f64),
@@ -1362,6 +1365,16 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                         detail: format!("field {key:?} is not a number"),
                     }),
                 }
+            };
+            let get = |key: &'static str| -> Result<f64, ValidateError> {
+                let value = table.get(key).ok_or_else(|| ValidateError::ParamsShape {
+                    model: "fossen_3dof",
+                    detail: format!("missing field {key:?}"),
+                })?;
+                number(key, value)
+            };
+            let optional = |key: &'static str| -> Result<f64, ValidateError> {
+                table.get(key).map_or(Ok(0.0), |value| number(key, value))
             };
             Ok(ModelParams::Fossen3Dof(Fossen3DofParams {
                 mass_kg: get("mass_kg")?,
@@ -1372,6 +1385,13 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                 x_u: get("x_u")?,
                 y_v: get("y_v")?,
                 n_r: get("n_r")?,
+                x_g_m: optional("x_g_m")?,
+                y_rdot: optional("y_rdot")?,
+                n_vdot: optional("n_vdot")?,
+                y_uv: optional("y_uv")?,
+                y_ur: optional("y_ur")?,
+                n_uv: optional("n_uv")?,
+                n_ur: optional("n_ur")?,
             }))
         }
         // Accepted although the schema doc names only fossen_3dof: the

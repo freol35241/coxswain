@@ -1197,7 +1197,7 @@ removed; missions.
 
 ## D-042: The model carries the maneuvering terms that balance the Munk moment
 
-Status: proposed. Prompted by the heading weave (diary 2026-12-12). Amends
+Status: accepted. Prompted by the heading weave (diary 2026-12-12). Amends
 D-020's model, not its rule: one model, two consumers.
 
 `Fossen3DofParams` has a diagonal M and a diagonal linear D, so the only
@@ -1259,17 +1259,20 @@ cannot settle whether a small hull is stable. The conversion from Clarke's
 total derivatives to D_1 is a tool, and lives with the analysis notebooks,
 outside this repo.
 
-Questions to settle before code:
+Settled on acceptance:
 
-- Astern. Lift resists sway either way, but its centre moves with the leading
-  edge, so N_uv likely changes sign with u while Y_uv does not. Per-term |u|
-  or u, or the lift terms ahead only.
-- The example vessel's coefficients, and how they are derived. They are
-  invented today; new invented numbers decide whether the example hull is
-  stable, which is the thing the simulator is for.
-- The passivity test holds for D_0 only. A non-symmetric D_1 can feed energy
-  in; that is the physics of course instability, and the test changes to say
-  so.
+- **Astern**: the lift block is on ahead only, D(u) = D_0 + max(u, 0) D_1.
+  Astern speeds are low and the coefficients for them rarely known.
+- **The example vessel**: an invented hull, L 3.0 m, B 1.2 m, T 0.15 m, yaw
+  radius of gyration L/4. Sway-yaw added mass and D_1 from Clarke less the
+  added-mass Coriolis part. D_0 from cross-flow drag on the hull's side, Cd 1,
+  linearized at 0.2 m/s sway and 0.1 rad/s yaw: the damping at rest is small,
+  and nothing measures it. Surge and mass are unchanged. The hull is stable on
+  a straight course to about 2 m/s and not from 2.5 m/s; that is what the
+  numbers say, and guidance copes with it, as it would on a real hull.
+- **Passivity** holds for D_0 alone; the model's test says so. A
+  non-symmetric D_1 feeding energy in is how a hull loses its straight-line
+  stability.
 
 ## Open questions (not yet decided)
 

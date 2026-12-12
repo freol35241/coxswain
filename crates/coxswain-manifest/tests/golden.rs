@@ -46,7 +46,7 @@ fn example_compiles_and_roundtrips() {
     assert_eq!(manifest.vessel_id.as_str(), "example-vessel-01");
     assert_eq!(manifest.name.as_str(), "Example");
     assert_eq!(manifest.revision, 7);
-    assert_eq!(manifest.schema_version, 11);
+    assert_eq!(manifest.schema_version, 12);
     assert_eq!(manifest.buses.len(), 6);
     assert_eq!(manifest.sensors.len(), 7);
     assert_eq!(manifest.actuator_nodes.len(), 3);
@@ -334,7 +334,7 @@ fn rejects_wrong_role_subtable() {
 // Rule 6: fossen_3dof requires exactly the eight fields.
 #[test]
 fn rejects_fossen_params_with_missing_field() {
-    let src = patched("n_r       = -110.0\n", "");
+    let src = patched("n_r       = -19.5\n", "");
     assert!(matches!(
         expect_invalid(&src),
         ValidateError::ParamsShape {
@@ -346,7 +346,7 @@ fn rejects_fossen_params_with_missing_field() {
 
 #[test]
 fn rejects_fossen_params_with_extra_field() {
-    let src = patched("n_r       = -110.0", "n_r       = -110.0\nbogus     = 1.0");
+    let src = patched("n_r       = -19.5", "n_r       = -19.5\nbogus     = 1.0");
     assert!(matches!(
         expect_invalid(&src),
         ValidateError::ParamsShape {
@@ -354,6 +354,21 @@ fn rejects_fossen_params_with_extra_field() {
             ..
         }
     ));
+}
+
+// D-042: the sway-yaw terms are optional, and absent is zero.
+#[test]
+fn fossen_optional_fields_default_to_zero() {
+    let src = patched(
+        "y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)\n",
+        "",
+    );
+    let m = coxswain_manifest::compile(&src).unwrap();
+    let coxswain_contract::ModelParams::Fossen3Dof(p) = m.config.estimator.model else {
+        panic!("not fossen_3dof");
+    };
+    assert_eq!(p.y_uv, 0.0);
+    assert_eq!(p.n_ur, -82.7);
 }
 
 // Rule 6: constant_velocity takes no params table.
@@ -466,14 +481,14 @@ fn rejects_inner_loop_on_udp_bus_outside_conn_segment() {
     ));
 }
 
-// Rule 10: schema_version must be 11. A prior-version manifest (schema_version
-// 10) is rejected outright now, same doctrine as every prior bump.
+// Rule 10: schema_version must be 12. A prior-version manifest (schema_version
+// 11) is rejected outright now, same doctrine as every prior bump.
 #[test]
 fn rejects_unknown_schema_version() {
-    let src = patched("schema_version = 11", "schema_version = 10");
+    let src = patched("schema_version = 12", "schema_version = 11");
     assert_eq!(
         expect_invalid(&src),
-        ValidateError::UnsupportedSchemaVersion(10)
+        ValidateError::UnsupportedSchemaVersion(11)
     );
 }
 
@@ -614,10 +629,10 @@ fn wrong_magic_is_rejected() {
 #[test]
 fn wrong_header_version_is_rejected() {
     let mut blob = example_blob();
-    blob[4] = 12;
+    blob[4] = 13;
     assert_eq!(
         coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())),
-        Err(ReadError::BadVersion(12))
+        Err(ReadError::BadVersion(13))
     );
 }
 

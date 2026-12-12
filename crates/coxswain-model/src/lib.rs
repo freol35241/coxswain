@@ -5,15 +5,18 @@
 //! State split follows the contract: eta = [n, e, psi] in the local NED
 //! tangent frame (meters, radians), nu = [u, v, r] in the `BodyVelocity`
 //! order (surge, sway, yaw rate). Kinematics eta_dot = R(psi) nu, dynamics
-//! M nu_dot + C(nu) nu + D nu = tau with tau the contract `ForceDemand`.
+//! M nu_dot + C(nu) nu + D(u) nu = tau with tau the contract `ForceDemand`.
 //!
-//! Assumptions baked into the `Fossen3DofParams` shape:
-//! - Body-fixed origin at the midship waterline with x_g = 0, so M is
-//!   diagonal and the parameter struct carries no coupling coefficients.
-//! - Added mass and linear damping follow the SNAME sign convention:
-//!   x_udot = -18 means 18 kg of added mass in surge (effective inertia
-//!   m - X_udot), and D = -diag(X_u, Y_v, N_r) with the coefficients
-//!   negative.
+//! The terms, SNAME convention, body origin midship (D-042):
+//! - M is rigid-body plus added mass, with the sway-yaw block coupled through
+//!   m x_g - Y_rdot and m x_g - N_vdot. Surge is uncoupled.
+//! - C(nu) comes from the full momenta p = M nu of the symmetrized M, as
+//!   Fossen's MSS `m2c` does in 3-DOF. It carries the Munk moment and is
+//!   skew-symmetric, so workless.
+//! - D(u) = D_0 + max(u, 0) D_1. D_0 is diagonal, the damping at rest. D_1 is
+//!   the sway-yaw lift that grows with speed ahead; astern it is left out
+//!   (D-042). D_1 need not be symmetric, so D can feed energy in: that is
+//!   how a hull loses its straight-line stability.
 
 #![no_std]
 
@@ -24,57 +27,98 @@ pub use frame::LocalFrame;
 use core::f64::consts::PI;
 
 use coxswain_contract::{ForceDemand, Fossen3DofParams};
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::{Matrix3, RowVector3, Vector3};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ModelError {
-    /// One of m - X_udot, m - Y_vdot, Izz - N_rdot is not strictly positive,
-    /// so M would not be positive definite.
+    /// M is not positive definite: a non-positive diagonal, or a sway-yaw
+    /// coupling at least as large as the inertias it couples.
     NonPositiveInertia,
 }
 
 pub struct Fossen3Dof {
-    m: Matrix3<f64>,
     m_inv: Matrix3<f64>,
-    d: Matrix3<f64>,
+    /// Symmetrized M, whose momenta give C(nu).
+    m_sym: Matrix3<f64>,
+    d0: Matrix3<f64>,
+    d1: Matrix3<f64>,
 }
 
 impl Fossen3Dof {
     pub fn new(params: &Fossen3DofParams) -> Result<Self, ModelError> {
-        let m_u = params.mass_kg - params.x_udot;
-        let m_v = params.mass_kg - params.y_vdot;
-        let m_r = params.izz_kg_m2 - params.n_rdot;
-        // The negated comparison also rejects NaN parameters.
-        if !(m_u > 0.0 && m_v > 0.0 && m_r > 0.0) {
+        let p = params;
+        let m_u = p.mass_kg - p.x_udot;
+        let m_v = p.mass_kg - p.y_vdot;
+        let m_r = p.izz_kg_m2 - p.n_rdot;
+        let m_vr = p.mass_kg * p.x_g_m - p.y_rdot;
+        let m_rv = p.mass_kg * p.x_g_m - p.n_vdot;
+        let m_sv = 0.5 * (m_vr + m_rv);
+        let det_vr = m_v * m_r - m_vr * m_rv;
+        // The negated comparison also rejects NaN parameters. Positive
+        // definiteness of the symmetric part makes the kinetic energy a norm;
+        // det_vr > 0 makes M invertible.
+        if !(m_u > 0.0 && m_v > 0.0 && m_r > 0.0 && m_v * m_r - m_sv * m_sv > 0.0 && det_vr > 0.0) {
             return Err(ModelError::NonPositiveInertia);
         }
+        #[rustfmt::skip]
+        let m_inv = Matrix3::new(
+            1.0 / m_u, 0.0,             0.0,
+            0.0,       m_r / det_vr,    -m_vr / det_vr,
+            0.0,       -m_rv / det_vr,  m_v / det_vr,
+        );
+        #[rustfmt::skip]
+        let m_sym = Matrix3::new(
+            m_u, 0.0,  0.0,
+            0.0, m_v,  m_sv,
+            0.0, m_sv, m_r,
+        );
+        #[rustfmt::skip]
+        let d1 = Matrix3::new(
+            0.0, 0.0,    0.0,
+            0.0, -p.y_uv, -p.y_ur,
+            0.0, -p.n_uv, -p.n_ur,
+        );
         Ok(Self {
-            m: Matrix3::from_diagonal(&Vector3::new(m_u, m_v, m_r)),
-            m_inv: Matrix3::from_diagonal(&Vector3::new(1.0 / m_u, 1.0 / m_v, 1.0 / m_r)),
-            d: Matrix3::from_diagonal(&Vector3::new(-params.x_u, -params.y_v, -params.n_r)),
+            m_inv,
+            m_sym,
+            d0: Matrix3::from_diagonal(&Vector3::new(-p.x_u, -p.y_v, -p.n_r)),
+            d1,
         })
     }
 
-    /// Body-frame acceleration nu_dot = M^-1 (tau - C(nu) nu - D nu).
-    pub fn nu_dot(&self, nu: Vector3<f64>, tau: &ForceDemand) -> Vector3<f64> {
-        let tau = Vector3::new(tau.surge_n, tau.sway_n, tau.yaw_nm);
-        self.m_inv * (tau - self.coriolis(nu) * nu - self.d * nu)
+    /// D(u): the lift block grows with speed ahead only.
+    fn damping(&self, u: f64) -> Matrix3<f64> {
+        self.d0 + self.d1 * u.max(0.0)
     }
 
-    /// d(nu_dot)/d(nu), analytic. The estimator's EKF consumes this in
-    /// Phase 3.
+    /// Body-frame acceleration nu_dot = M^-1 (tau - C(nu) nu - D(u) nu).
+    pub fn nu_dot(&self, nu: Vector3<f64>, tau: &ForceDemand) -> Vector3<f64> {
+        let tau = Vector3::new(tau.surge_n, tau.sway_n, tau.yaw_nm);
+        self.m_inv * (tau - self.coriolis(nu) * nu - self.damping(nu[0]) * nu)
+    }
+
+    /// d(nu_dot)/d(nu), analytic; the estimator's EKF consumes it. At u = 0
+    /// it takes the one-sided derivative from astern, where D_1 is off.
     pub fn jacobian_nu(&self, nu: Vector3<f64>) -> Matrix3<f64> {
-        let m_u = self.m[(0, 0)];
-        let m_v = self.m[(1, 1)];
         let (u, v, r) = (nu[0], nu[1], nu[2]);
-        // d(C(nu) nu)/d(nu) with C(nu) nu = [-m_v v r, m_u u r, (m_v - m_u) u v].
-        #[rustfmt::skip]
-        let c_jac = Matrix3::new(
-            0.0,             -m_v * r,        -m_v * v,
-            m_u * r,         0.0,             m_u * u,
-            (m_v - m_u) * v, (m_v - m_u) * u, 0.0,
-        );
-        -(self.m_inv * (c_jac + self.d))
+        let s = &self.m_sym;
+        let p = s * nu;
+        // C(nu) nu = [-p_v r, p_u r, p_v u - p_u v] with p = S nu.
+        let row = |i: usize| RowVector3::new(s[(i, 0)], s[(i, 1)], s[(i, 2)]);
+        let c_jac = Matrix3::from_rows(&[
+            -row(1) * r + RowVector3::new(0.0, 0.0, -p[1]),
+            row(0) * r + RowVector3::new(0.0, 0.0, p[0]),
+            row(1) * u - row(0) * v + RowVector3::new(p[1], -p[0], 0.0),
+        ]);
+        let mut d_jac = self.damping(u);
+        if u > 0.0 {
+            // d(max(u, 0) D_1 nu)/du lands in the surge column.
+            let lift = self.d1 * nu;
+            for i in 0..3 {
+                d_jac[(i, 0)] += lift[i];
+            }
+        }
+        -(self.m_inv * (c_jac + d_jac))
     }
 
     /// Rotation of body velocities into the NED tangent frame: z-rotation by
@@ -113,17 +157,15 @@ impl Fossen3Dof {
         (eta_next, nu_next)
     }
 
-    /// C(nu) for diagonal M. Skew-symmetric by construction, so the Coriolis
-    /// term is workless; the tests assert that property.
+    /// C(nu) from the momenta of the symmetrized M. Skew-symmetric by
+    /// construction, so the Coriolis term is workless; the tests assert it.
     fn coriolis(&self, nu: Vector3<f64>) -> Matrix3<f64> {
-        let m_u = self.m[(0, 0)];
-        let m_v = self.m[(1, 1)];
-        let (u, v) = (nu[0], nu[1]);
+        let p = self.m_sym * nu;
         #[rustfmt::skip]
         let c = Matrix3::new(
-            0.0,     0.0,      -m_v * v,
-            0.0,     0.0,      m_u * u,
-            m_v * v, -m_u * u, 0.0,
+            0.0,  0.0,   -p[1],
+            0.0,  0.0,   p[0],
+            p[1], -p[0], 0.0,
         );
         c
     }
@@ -149,6 +191,28 @@ mod tests {
     fn example() -> Fossen3DofParams {
         Fossen3DofParams {
             mass_kg: 210.0,
+            izz_kg_m2: 118.1,
+            x_udot: -18.0,
+            y_vdot: -72.8,
+            n_rdot: -2.9,
+            x_u: -35.0,
+            y_v: -46.1,
+            n_r: -19.5,
+            x_g_m: 0.0,
+            y_rdot: -18.5,
+            n_vdot: -36.5,
+            y_uv: -80.2,
+            y_ur: 46.3,
+            n_uv: -12.6,
+            n_ur: -82.7,
+        }
+    }
+
+    /// Diagonal M and D, no lift: the model before D-042, whose axes
+    /// decouple at rest.
+    fn diagonal() -> Fossen3DofParams {
+        Fossen3DofParams {
+            mass_kg: 210.0,
             izz_kg_m2: 95.0,
             x_udot: -18.0,
             y_vdot: -140.0,
@@ -156,11 +220,16 @@ mod tests {
             x_u: -35.0,
             y_v: -220.0,
             n_r: -110.0,
+            ..Default::default()
         }
     }
 
     fn model() -> Fossen3Dof {
         Fossen3Dof::new(&example()).unwrap()
+    }
+
+    fn kinetic(m: &Fossen3Dof, nu: Vector3<f64>) -> f64 {
+        0.5 * nu.dot(&(m.m_sym * nu))
     }
 
     fn tau(surge: f64, sway: f64, yaw: f64) -> ForceDemand {
@@ -194,7 +263,7 @@ mod tests {
     /// converges to force/damping with time constant inertia/damping, and the
     /// approach matches the analytic exponential.
     fn assert_terminal(axis: usize, force: f64, inertia: f64, damping: f64) {
-        let m = model();
+        let m = Fossen3Dof::new(&diagonal()).unwrap();
         let t = match axis {
             0 => tau(force, 0.0, 0.0),
             1 => tau(0.0, force, 0.0),
@@ -259,16 +328,26 @@ mod tests {
         }
     }
 
+    /// Holds for D_0 alone. The lift block D_1 need not be dissipative: a
+    /// hull that loses its straight-line stability gains energy from its
+    /// own motion, which `example_hull_turns_unstable_with_speed` shows.
     #[test]
     fn passivity_energy_decreases_unforced() {
-        let m = model();
+        let p = Fossen3DofParams {
+            y_uv: 0.0,
+            y_ur: 0.0,
+            n_uv: 0.0,
+            n_ur: 0.0,
+            ..example()
+        };
+        let m = Fossen3Dof::new(&p).unwrap();
         let t = tau(0.0, 0.0, 0.0);
         let mut eta = zero();
         let mut nu = Vector3::new(1.0, 0.5, 0.3);
-        let mut energy = 0.5 * nu.dot(&(m.m * nu));
+        let mut energy = kinetic(&m, nu);
         for _ in 0..1000 {
             (eta, nu) = m.step(eta, nu, &t, 0.01);
-            let next = 0.5 * nu.dot(&(m.m * nu));
+            let next = kinetic(&m, nu);
             assert!(next < energy, "energy rose: {next} >= {energy}");
             energy = next;
         }
@@ -283,6 +362,7 @@ mod tests {
             Vector3::new(1.0, 0.0, 0.0),
             Vector3::new(1.5, -0.4, 0.2),
             Vector3::new(-0.8, 0.6, -0.5),
+            Vector3::new(3.0, 0.3, -0.4),
         ];
         let eps = 1e-5;
         for nu in cases {
@@ -353,10 +433,72 @@ mod tests {
         assert!(eta[0].abs() < 1e-9, "north {}", eta[0]);
     }
 
+    /// Before D-042 the model was these formulas, with diagonal M and D;
+    /// with the new terms at zero it still is.
+    #[test]
+    fn without_the_new_terms_the_model_is_unchanged() {
+        let p = diagonal();
+        let m = Fossen3Dof::new(&p).unwrap();
+        let (m_u, m_v, m_r) = (228.0, 350.0, 175.0);
+        let t = tau(50.0, -20.0, 10.0);
+        for nu in [Vector3::new(1.5, -0.4, 0.2), Vector3::new(-0.8, 0.6, -0.5)] {
+            let (u, v, r) = (nu[0], nu[1], nu[2]);
+            let old = Vector3::new(
+                (50.0 + m_v * v * r - 35.0 * u) / m_u,
+                (-20.0 - m_u * u * r - 220.0 * v) / m_v,
+                (10.0 - (m_v - m_u) * u * v - 110.0 * r) / m_r,
+            );
+            assert!((m.nu_dot(nu, &t) - old).norm() < 1e-12, "{nu:?}");
+        }
+    }
+
+    /// The sway-yaw block of the Jacobian on a straight run at speed u.
+    fn straight_run_eigen_max(m: &Fossen3Dof, u: f64) -> f64 {
+        let j = m.jacobian_nu(Vector3::new(u, 0.0, 0.0));
+        let (a, b, c, d) = (j[(1, 1)], j[(1, 2)], j[(2, 1)], j[(2, 2)]);
+        let half_tr = 0.5 * (a + d);
+        let disc = half_tr * half_tr - (a * d - b * c);
+        if disc >= 0.0 {
+            half_tr + libm::sqrt(disc)
+        } else {
+            half_tr
+        }
+    }
+
+    /// The example hull (diary 2026-12-12): stable on a straight course to
+    /// about 2 m/s, unstable from 2.5 m/s. The scratch analysis that chose
+    /// the coefficients put the crossing between the two.
+    #[test]
+    fn example_hull_turns_unstable_with_speed() {
+        let m = model();
+        for u in [0.5, 1.0, 2.0] {
+            let e = straight_run_eigen_max(&m, u);
+            assert!(e < 0.0, "u {u}: {e}");
+        }
+        for u in [2.5, 3.0, 5.0] {
+            let e = straight_run_eigen_max(&m, u);
+            assert!(e > 0.0, "u {u}: {e}");
+        }
+        // Astern the lift is off, so only damping at rest and the Munk
+        // moment are left; the Munk moment wins sooner.
+        let e = straight_run_eigen_max(&m, -1.0);
+        assert!(e > 0.0, "astern at 1 m/s: {e}");
+    }
+
     #[test]
     fn non_positive_inertia_rejected() {
         let mut p = example();
         p.mass_kg = -300.0;
+        assert!(matches!(
+            Fossen3Dof::new(&p),
+            Err(ModelError::NonPositiveInertia)
+        ));
+        // A coupling as large as the inertias it couples.
+        let p = Fossen3DofParams {
+            y_rdot: -400.0,
+            n_vdot: -400.0,
+            ..example()
+        };
         assert!(matches!(
             Fossen3Dof::new(&p),
             Err(ModelError::NonPositiveInertia)

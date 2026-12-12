@@ -1,16 +1,18 @@
-# Coxswain Vessel Manifest: Schema Draft v0.12
+# Coxswain Vessel Manifest: Schema Draft v0.13
 
 The manifest is the per-vessel statement of what exists, where it terminates, and what
 the estimator is licensed to trust. It is authored as TOML, validated and compiled
 host-side to a signed, CRC-protected binary blob (postcard), and written to an A/B flash
 region on the conn node during commissioning. The firmware treats it as pure data.
 
-Doc revision is v0.12. The wire-facing `manifest.schema_version` bumps 10 -> 11
-for `[[claimant]] caller` and `may_reset`, `[helm]`, and
+Doc revision is v0.13. The wire-facing `manifest.schema_version` bumps 11 -> 12
+for seven optional `fossen_3dof` parameters, sway-yaw added mass and the
+lift that grows with speed (D-042); absent, each is zero. Version 11 added
+`[[claimant]] caller` and `may_reset`, `[helm]`, and
 `[supervisor] stream_stale_ms` (D-041). Version 10 added
 `[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
 declared stop source with a required `stop_on_silence` and moved the RC
-claimant to an optional `[rc.claimant]` (D-037). All three change the compiled
+claimant to an optional `[rc.claimant]` (D-037). All four change the compiled
 blob layout. A reader rejects a blob of any other schema_version outright rather
 than mis-parsing it, same doctrine as every prior bump.
 
@@ -44,7 +46,7 @@ Design rules encoded in this schema:
 # ============================================================
 
 [manifest]
-schema_version = 11         # firmware refuses unknown major versions
+schema_version = 12         # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 # keelson_base_path = "keelson"  # optional; the vessel's Keelson key prefix
                                  # with vessel_id as the entity (D-038)
@@ -281,14 +283,23 @@ heading = ["mag_main", "gyro_retrofit"]   # both fused, weighted by declared std
 # validates this table against the shape `estimator.model` selects, and knows
 # nothing else about it. Identification output, not hand-authored.
 [estimator.params]
+# The example hull is invented: L 3.0 m, B 1.2 m, T 0.15 m. Sway-yaw added
+# mass and lift from Clarke et al. (1983) less their Coriolis part, damping
+# at rest from cross-flow drag at 0.2 m/s and 0.1 rad/s, Cd 1 (D-042).
 mass_kg   = 210.0
-izz_kg_m2 = 95.0
+izz_kg_m2 = 118.1
 x_udot    = -18.0     # added mass
-y_vdot    = -140.0
-n_rdot    = -80.0
-x_u       = -35.0     # linear damping
-y_v       = -220.0
-n_r       = -110.0
+y_vdot    = -72.8
+n_rdot    = -2.9
+y_rdot    = -18.5     # sway-yaw added mass (D-042)
+n_vdot    = -36.5
+x_u       = -35.0     # linear damping at rest
+y_v       = -46.1
+n_r       = -19.5
+y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)
+y_ur      = 46.3
+n_uv      = -12.6
+n_ur      = -82.7
 
 # ------------------------------------------------------------
 # Supervisor: minimal timing/authority constants that must exist

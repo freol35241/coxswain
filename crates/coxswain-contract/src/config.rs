@@ -65,8 +65,10 @@ impl Default for SensorConfig {
     }
 }
 
-/// Mirrors docs/manifest-schema.md [estimator.params].
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Mirrors docs/manifest-schema.md [estimator.params]. SNAME convention,
+/// body origin midship. The last seven are D-042's: zero is the model
+/// without them, so `..Default::default()` reads as "not identified".
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fossen3DofParams {
     pub mass_kg: f64,
@@ -74,9 +76,21 @@ pub struct Fossen3DofParams {
     pub x_udot: f64,
     pub y_vdot: f64,
     pub n_rdot: f64,
+    /// Linear damping at rest.
     pub x_u: f64,
     pub y_v: f64,
     pub n_r: f64,
+    /// Centre of gravity ahead of the origin, metres.
+    pub x_g_m: f64,
+    /// Sway-yaw added mass.
+    pub y_rdot: f64,
+    pub n_vdot: f64,
+    /// Sway-yaw damping per m/s of surge ahead: the hull's lift, less the
+    /// added-mass Coriolis part the model already carries (D-042).
+    pub y_uv: f64,
+    pub y_ur: f64,
+    pub n_uv: f64,
+    pub n_ur: f64,
 }
 
 /// Discriminant mirrors `estimator.model`; opaque versioned params per D-018.

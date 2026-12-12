@@ -79,6 +79,7 @@ fn config_with_fence(grant: ConnGrantDefault, fence: GeofenceConfig) -> VesselCo
                 x_u: -60.0,
                 y_v: -150.0,
                 n_r: -80.0,
+                ..Default::default()
             }),
             gnss: BoundedList::new(),
             imu: BoundedList::new(),

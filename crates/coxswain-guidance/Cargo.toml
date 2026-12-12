@@ -19,3 +19,6 @@ coxswain-sim = { path = "../coxswain-sim" }
 # Closed-loop underactuation tests need the allocator in the loop: guidance
 # tau alone does not exercise the drift-and-reapproach hold honestly.
 coxswain-allocation = { path = "../coxswain-allocation" }
+# To call the model's Jacobian, which takes nalgebra vectors, and check
+# guidance's sway-yaw block against it. Already in the tree via the model.
+nalgebra = { version = "0.34", default-features = false, features = ["libm"] }
