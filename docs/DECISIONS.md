@@ -1294,6 +1294,98 @@ Amended after review:
   A guidance test pins those floors. Tuning on the whole sway-yaw block
   waits for identification.
 
+## D-043: On a `keelson` bus, Coxswain drives Keelson executors as their controller
+
+Status: proposed.
+
+**The gap.** A `keelson` bus (D-034) renders each effector as a stream in
+physical units, `thrust_newton_setpoint` and the Coxswain-specific
+`rudder_angle_deg_setpoint`, and performs no act. Under Keelson 0.6.0-pre.20 an
+executor acts on a stream only while a connection to it is in force, made by
+its own deployment config or by an act (protocol specification §1, rules 2
+and 3), and the streams it takes are `vehicle_control/v1` axes: bipolar
+percent per device, `throttle/<id>`, `steering/<id>`, `thruster/<id>`,
+`azimuth/<id>`. So Coxswain can drive a simulator configured at deployment to
+listen to it, as the external-plant rig does, and nothing that expects its
+controller to take ownership and map its axes: a Keelson vessel simulator, or
+an actuation connector driving real drives on a bench.
+
+**Proposal.** Coxswain, on a `keelson` bus only, may be the controller of one
+downstream executor: a client of its `control_ownership/v1`, as any station
+is a client of Coxswain's.
+
+- **Percent streams.** Each effector on a `keelson` bus also publishes its
+  output in percent, as Keelson defines it per device: a thruster as
+  `thrust_pct_setpoint`, +100 its `max_thrust_fwd_n`, -100 its
+  `max_thrust_rev_n`; a rudder as percent of `max_angle_rad`. Keelson has no
+  rudder percent subject, so the rudder's is Coxswain-specific until upstream
+  registers one (asked for alongside `rudder_angle_deg_setpoint`). Source id
+  `coxswain/<effector id>` as now, one device per source. The physical streams
+  stay: they are the same setpoint in another unit, as `thrust_pct` and
+  `thrust_newton` are.
+- **Two ways to connect, per bus.** `[bus.keelson] connect = "config"` is
+  today: the executor's own deployment config connects the streams and
+  Coxswain makes no act. `connect = "ownership"` adds `executor`, the
+  executor's `{entity}/{source}`, and `group` (default `motion`), and
+  Coxswain asks for that group with a mapping of each effector's axis
+  to its own percent stream, `<id>` the effector id: `throttle/<id>` for a
+  thruster pointing ahead, `thruster/<id>` for one pointing to starboard
+  (to port, inverted), `steering/<id>` for a rudder. Any other mounting has
+  no axis and is a compile error. The executor's device ids must therefore be the manifest's
+  effector ids; a refused mapping names the ones it accepts, and is a fault.
+- **When.** Asked on arming, released on disarming and on a stop. Arming
+  waits for the grant, with the call's timeout, and is refused without it:
+  a vessel armed with nothing connected would report authority it does not
+  have. Coxswain uses `request`, never `take`: it does not preempt whoever
+  holds the executor, and a pending request is cancelled on timeout.
+- **Liveness and loss.** Coxswain declares its own liveliness token as the
+  owner, as a station does. Losing the group (the executor's state names
+  another owner, its stop latches, or its liveliness goes) is reported in the
+  `actuation` health source beside divergence (D-029), and Coxswain disarms:
+  an armed vessel whose outputs reach nothing is not armed. It does not ask
+  again until armed again, which is rule 8's "a displaced order does not
+  resume by itself" seen from the controller's side.
+- **Stops.** Coxswain's stop cuts its outputs, which the executor follows,
+  and releases the group. It does not call the executor's `emergency_stop/v1`:
+  a stop source that wants every executor stopped calls each one, and that is
+  Keelson's arrangement, not Coxswain's to relay. The executor's own stop
+  reaches Coxswain as loss, above.
+
+**What it does not change.** The supervisor still owns Coxswain's conn
+(invariant 2): holding someone else's executor is an output backend's
+business, below allocation, and no claimant of Coxswain's reaches the
+executor except through Coxswain's outputs. Effectors on a `keelson` bus stay
+a test-build exception to D-011 and D-027 (D-034): the manifest is not
+self-sufficient, so the `keelson-bus` feature is needed and release builds
+refuse it. Whatever renders the executor's output onto hardware owns the
+failsafe that survives Coxswain's death; with ownership, the executor's
+dead-man on stale axes is that failsafe for the streams.
+
+**Schema.** `connect`, `executor`, `group` under `[bus.keelson]`; a version
+bump. Absent `connect` reads as `"config"`, today's behaviour.
+
+Rejected: driving a whole-vehicle executor's bare `steering` and `throttle`
+(`mavlink2keelson` in front of ArduPilot). That puts an autopilot under an
+autopilot; Coxswain's allocator speaks per device. Also rejected: percent only,
+leaving the deployment config to connect it. It needs no code in Coxswain
+beyond the units, but no executor with ownership accepts a stream nobody
+connected by an act, so the bench case stays out of reach.
+
+Open, for discussion before code:
+
+1. Asking on arming against holding from startup. Startup would keep a human
+   at the executor from taking over while Coxswain is idle; arming ties
+   Coxswain's arming to a network call, on a test build only.
+2. Loss disarming against loss only reported. Disarming is proposed; it adds
+   a disarm cause the supervisor does not have, while report-only matches
+   divergence today.
+3. One executor per bus against one per effector. One per bus is proposed:
+   a simulator is one executor for the whole vessel. A bench with two
+   connectors declares two buses.
+4. What tests it, since pre.20 names `vehicle_simulator_control/v1` but no
+   connector serves it yet. `KeelsonBusPeer` would grow the executor side of
+   `control_ownership/v1`, as the hosted tests' station grew the client side.
+
 ## Open questions (not yet decided)
 
 - Whether any order given while disarmed should take effect on arming. A
