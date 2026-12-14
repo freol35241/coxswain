@@ -357,13 +357,20 @@ mod tests {
     fn example() -> Fossen3DofParams {
         Fossen3DofParams {
             mass_kg: 210.0,
-            izz_kg_m2: 95.0,
+            izz_kg_m2: 118.1,
             x_udot: -18.0,
-            y_vdot: -140.0,
-            n_rdot: -80.0,
+            y_vdot: -72.8,
+            n_rdot: -2.9,
             x_u: -35.0,
-            y_v: -220.0,
-            n_r: -110.0,
+            y_v: -46.1,
+            n_r: -19.5,
+            x_g_m: 0.0,
+            y_rdot: -18.5,
+            n_vdot: -36.5,
+            y_uv: -80.2,
+            y_ur: 46.3,
+            n_uv: -12.6,
+            n_ur: -82.7,
         }
     }
 
@@ -401,11 +408,14 @@ mod tests {
         let p = example();
         let model = ProcessModel::Hydrodynamic(Fossen3Dof::new(&p).unwrap());
         let (u, r) = (2.0, 0.05);
-        // v = 0: C(nu) nu = [0, m_u u r, 0], D nu = [-x_u u, 0, -n_r r].
+        // v = 0, with m_s the symmetrized sway-yaw inertia (D-042):
+        // C(nu) nu = [-m_s r^2, m_u u r, m_s u r],
+        // D(u) nu = [-x_u u, -u y_ur r, -(n_r + u n_ur) r].
+        let m_s = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
         let tau = ForceDemand {
-            surge_n: -p.x_u * u,
-            sway_n: (p.mass_kg - p.x_udot) * u * r,
-            yaw_nm: -p.n_r * r,
+            surge_n: -p.x_u * u - m_s * r * r,
+            sway_n: (p.mass_kg - p.x_udot) * u * r - u * p.y_ur * r,
+            yaw_nm: m_s * u * r - (p.n_r + u * p.n_ur) * r,
         };
         let mut ekf = Ekf::init(0.0, 0.0, 1.0, 0.0, 0.1);
         ekf.x[3] = u;

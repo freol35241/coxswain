@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 /// rejects a v(n+1) manifest and vice versa. Deliberate: pre-release, so old
 /// readers simply reject new blobs and new readers reject old ones, no
 /// migration path needed.
-pub const SCHEMA_VERSION: u16 = 11;
+pub const SCHEMA_VERSION: u16 = 12;
 
 /// Fixed-capacity UTF-8 string, zero-padded. Exists so the blob needs no
 /// allocator; 32 bytes fits every identifier the schema doc uses.

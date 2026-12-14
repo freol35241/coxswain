@@ -1195,6 +1195,105 @@ and attachment (`zenoh-ext`, for the attachment's wire format); emergency
 stop; orders and streams in the core; ownership, with the old protocol
 removed; missions.
 
+## D-042: The model carries the maneuvering terms that balance the Munk moment
+
+Status: accepted. Prompted by the heading weave (diary 2026-12-12). Amends
+D-020's model, not its rule: one model, two consumers.
+
+`Fossen3DofParams` has a diagonal M and a diagonal linear D, so the only
+sway-yaw coupling the model knows is the added-mass Coriolis term, the Munk
+moment -(m_v - m_u) u v. It is real, but on a real hull it is partly balanced
+by lift on the hull and its appendages, and the model has nothing to balance
+it with. The example hull is therefore unstable on a straight course above
+0.93 m/s, an artefact of what is missing, not a property of any hull.
+
+How MSS (Fossen's toolbox, `cybergalactic/MSS`) treats it:
+
+- Linear maneuvering models (`clarke83.m`, `Lcontainer.m`): sway and yaw are
+  one coupled block, M nu_dot + N(U) nu = tau, with total derivatives Y_v,
+  Y_r, N_v, N_r that include the linearized Coriolis terms and scale with U,
+  and a non-diagonal M (Y_rdot, N_vdot, m x_g).
+- Nonlinear model-test ships (`mariner.m`): Abkowitz polynomials, with
+  rest and speed-proportional terms side by side (Y_v v and Y_vu v u).
+- Vectorial models (`otter.m`, `osv.m`): C(nu) from the full M, damping from
+  panel-code data plus cross-flow drag. The Otter drops the sway-yaw
+  added-mass Coriolis terms "to avoid retaining unbalanced Munk-moment
+  contributions without the complementary terms", which is this problem.
+
+**Proposal.** Keep the vectorial form, and add what balances the Munk
+moment:
+
+- **M** gains the sway-yaw off-diagonals, m x_g - Y_rdot and m x_g - N_vdot,
+  and the body origin stays midship with x_g allowed off it. M is inverted
+  once in `new`.
+- **C(nu)** comes from the full momenta p = M nu, as MSS's `m2c` does for
+  3-DOF, on the symmetrized M. It stays skew-symmetric, so workless.
+- **D(u) = D_0 + max(u, 0) D_1** (astern settled below). D_0 is today's diagonal, the damping at rest that
+  station keeping and drift run on. D_1 is a speed-proportional sway-yaw
+  block (Y_uv, Y_ur, N_uv, N_ur), the hull's lift. Since C already carries the
+  Munk moment, D_1 is the total derivatives less their Coriolis part, so
+  nothing is counted twice.
+- **Parameters**: `Fossen3DofParams` gains `x_g_m`, `y_rdot`, `n_vdot`,
+  `y_uv`, `y_ur`, `n_uv`, `n_ur`. All default to zero, which is today's model
+  exactly. Same model name, schema version bump.
+- **Consumers** (D-020): the model's `nu_dot` and its Jacobian, which the
+  estimator and simulator call unchanged. Guidance derives its heading
+  damping from the linearized sway-yaw block at the current surge speed:
+  the yaw damping that settled sway adds or removes, the Schur complement of
+  the 2x2 block. That replaces the Munk-only u^2 schedule found for the weave,
+  and is zero or negative for a hull that is stable on its own. Closed form,
+  no allocation.
+
+Rejected: the lumped linear form, N(U) = U N'. It has no damping at rest and
+is linearized about straight-ahead motion, which station keeping and drift
+are not. Also rejected: constant Y_r and N_v added to D (this entry's first
+draft), right at one speed only.
+
+**Where the numbers come from.** Parameters stay identification output
+(manifest schema). Clarke et al. (1983) gives every new coefficient from main
+dimensions, but small craft are outside its data: for two plausible 210 kg
+hulls (L 3.0 to 3.5 m, B/T 8 to 11 against about 2 to 4 for the ships it was
+fitted to), Y_rdot changes sign between them and the straight-line stability
+index is near zero for both, one stable and one not. It can seed numbers; it
+cannot settle whether a small hull is stable. The conversion from Clarke's
+total derivatives to D_1 is a tool, and lives with the analysis notebooks,
+outside this repo.
+
+Settled on acceptance:
+
+- **Astern**: the lift block is on ahead only, D(u) = D_0 + max(u, 0) D_1.
+  Astern speeds are low and the coefficients for them rarely known.
+- **The example vessel**: an invented hull, L 3.0 m, B 1.2 m, T 0.15 m, yaw
+  radius of gyration L/4. Sway-yaw added mass and D_1 from Clarke less the
+  added-mass Coriolis part. D_0 from cross-flow drag on the hull's side, Cd 1,
+  linearized at 0.2 m/s sway and 0.1 rad/s yaw: the damping at rest is small,
+  and nothing measures it. Surge and mass are unchanged. The hull is stable on
+  a straight course to about 2 m/s and not from 2.5 m/s; that is what the
+  numbers say, and guidance copes with it, as it would on a real hull.
+- **Passivity** holds for D_0 alone; the model's test says so. A
+  non-symmetric D_1 feeding energy in is how a hull loses its straight-line
+  stability.
+
+Amended after review:
+
+- **The sway-yaw added mass is symmetric**: the model couples by
+  m x_g - (Y_rdot + N_vdot) / 2. An ideal fluid makes Y_rdot and N_vdot
+  equal; Clarke's regression does not, and its difference is scatter. With
+  M non-symmetric, C and D_0 did not keep the energy from rising (by 9 %
+  on the example with little damping), so passivity was a margin, not a
+  property. The example's stability crossing is unchanged.
+- **Valid parameters are the model's to say.** `Fossen3Dof::new` also
+  rejects damping that does not damp (D_0's diagonal not negative, Y_uv
+  positive, anything not finite), and the manifest compiler asks it, so
+  guidance never derives gains from parameters the estimator would refuse.
+- **The heading loop is stable but slower than designed.** Guidance's
+  design takes sway as following instantly for the inertia and as settled
+  for the damping; on the example sway is about as fast as the loop. The
+  linear loop decays at 0.12 to 0.23 /s ahead against the 0.5 designed,
+  0.06 at 1 m/s astern, and on a hull without these terms 0.02 at 5 m/s.
+  A guidance test pins those floors. Tuning on the whole sway-yaw block
+  waits for identification.
+
 ## Open questions (not yet decided)
 
 - Whether any order given while disarmed should take effect on arming. A

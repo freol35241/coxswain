@@ -389,9 +389,11 @@ fn grant_revoke_failsafe_end_to_end() {
         s.conn == "unheld" && s.failsafe.as_deref() == Some("ClaimantLost")
     });
 
-    // The failsafe station-keep brakes and settles: over the next 20 s the
-    // position stabilizes to meter-scale drift across the last 5 s.
-    let settle = h.collect_for(Duration::from_secs(20));
+    // The failsafe station-keep brakes and settles: over the next 30 s the
+    // position stabilizes to meter-scale drift across the last 5 s. Braking
+    // from the stream's 3.5 m/s it overshoots the hold point by about 5 m
+    // and loops back, settled 20 to 25 s after the loss (diary 2026-12-12).
+    let settle = h.collect_for(Duration::from_secs(30));
     let t_end = settle.last().expect("no status lines while settling").t_s;
     let last5: Vec<GeoPoint> = settle
         .iter()

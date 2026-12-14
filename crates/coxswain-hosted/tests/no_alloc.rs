@@ -67,13 +67,20 @@ const GYRO: SensorId = SensorId(3);
 fn example() -> Fossen3DofParams {
     Fossen3DofParams {
         mass_kg: 210.0,
-        izz_kg_m2: 95.0,
+        izz_kg_m2: 118.1,
         x_udot: -18.0,
-        y_vdot: -140.0,
-        n_rdot: -80.0,
+        y_vdot: -72.8,
+        n_rdot: -2.9,
         x_u: -35.0,
-        y_v: -220.0,
-        n_r: -110.0,
+        y_v: -46.1,
+        n_r: -19.5,
+        x_g_m: 0.0,
+        y_rdot: -18.5,
+        n_vdot: -36.5,
+        y_uv: -80.2,
+        y_ur: 46.3,
+        n_uv: -12.6,
+        n_ur: -82.7,
     }
 }
 

@@ -15,6 +15,8 @@ use coxswain_contract::{
     ModelParams, SensorConfig, SensorId, SensorRole, SupervisorConfig, Timestamp, VesselConfig,
 };
 use coxswain_estimator::LocalFrame;
+use coxswain_model::Fossen3Dof;
+use nalgebra::{Matrix3, Vector3};
 
 pub const GNSS_ID: SensorId = SensorId(1);
 pub const HEADING_ID: SensorId = SensorId(2);
@@ -455,19 +457,30 @@ pub fn merge(streams: Vec<Vec<Measurement>>) -> Vec<Measurement> {
 // Force demands for the hydrodynamic prior.
 
 /// tau that balances the example vessel dynamics at the given steady nu:
-/// M nu_dot = tau - C(nu) nu - D nu, so tau = C(nu) nu + D nu makes nu a
-/// fixed point and the model coasts along the truth trajectory exactly.
-/// Closed form for the diagonal M and D of the example vessel coefficients.
+/// M nu_dot = tau - C(nu) nu - D(u) nu, so tau = C(nu) nu + D(u) nu makes
+/// nu a fixed point and the model coasts along the truth trajectory exactly.
+/// Taken from the model itself, which is linear in tau: nu_dot(nu, tau) =
+/// nu_dot(nu, 0) + M^-1 tau, so tau = -M nu_dot(nu, 0), with M^-1 read off
+/// column by column.
 pub fn balancing_tau(truth: &Truth) -> ForceDemand {
-    let p = example_fossen_params();
-    let m_u = p.mass_kg - p.x_udot;
-    let m_v = p.mass_kg - p.y_vdot;
-    let (u, v, r) = (truth.u, truth.v, truth.r);
-    // C(nu) nu = [-m_v v r, m_u u r, (m_v - m_u) u v], D = -diag(x_u, y_v, n_r).
+    let model = Fossen3Dof::new(&example_fossen_params()).expect("example params are valid");
+    let nu = Vector3::new(truth.u, truth.v, truth.r);
+    let tau = |surge_n, sway_n, yaw_nm| ForceDemand {
+        surge_n,
+        sway_n,
+        yaw_nm,
+    };
+    let free = model.nu_dot(nu, &tau(0.0, 0.0, 0.0));
+    let m_inv = Matrix3::from_columns(&[
+        model.nu_dot(nu, &tau(1.0, 0.0, 0.0)) - free,
+        model.nu_dot(nu, &tau(0.0, 1.0, 0.0)) - free,
+        model.nu_dot(nu, &tau(0.0, 0.0, 1.0)) - free,
+    ]);
+    let tau = -m_inv.try_inverse().expect("M is invertible") * free;
     ForceDemand {
-        surge_n: -m_v * v * r - p.x_u * u,
-        sway_n: m_u * u * r - p.y_v * v,
-        yaw_nm: (m_v - m_u) * u * v - p.n_r * r,
+        surge_n: tau[0],
+        sway_n: tau[1],
+        yaw_nm: tau[2],
     }
 }
 
@@ -503,13 +516,20 @@ fn sensor(id: SensorId, role: SensorRole, license: License, max_age_ms: u64) -> 
 pub fn example_fossen_params() -> Fossen3DofParams {
     Fossen3DofParams {
         mass_kg: 210.0,
-        izz_kg_m2: 95.0,
+        izz_kg_m2: 118.1,
         x_udot: -18.0,
-        y_vdot: -140.0,
-        n_rdot: -80.0,
+        y_vdot: -72.8,
+        n_rdot: -2.9,
         x_u: -35.0,
-        y_v: -220.0,
-        n_r: -110.0,
+        y_v: -46.1,
+        n_r: -19.5,
+        x_g_m: 0.0,
+        y_rdot: -18.5,
+        n_vdot: -36.5,
+        y_uv: -80.2,
+        y_ur: 46.3,
+        n_uv: -12.6,
+        n_ur: -82.7,
     }
 }
 
