@@ -10,7 +10,8 @@ use zenoh::Wait;
 use zenoh::liveliness::LivelinessToken;
 
 use crate::control::{
-    CONTROL_OWNERSHIP, GROUP, VEHICLE_CONTROL, VEHICLE_LIFECYCLE, VEHICLE_NAVIGATION,
+    CONTROL_OWNERSHIP, GROUP, VEHICLE_CONTROL, VEHICLE_LIFECYCLE, VEHICLE_MISSION,
+    VEHICLE_NAVIGATION,
 };
 use crate::convert::{seal, wall_to_proto};
 use crate::error::Error;
@@ -22,8 +23,11 @@ use crate::proto::keelson::interfaces::vehicle_control::{
     ControlAxisMapping, ControlAxisMappingAck,
 };
 use crate::proto::keelson::interfaces::vehicle_lifecycle::{ArmRequest, ArmResponse};
+use crate::proto::keelson::interfaces::vehicle_mission::{
+    MissionUploadResponse, SetCurrentWaypointRequest, SetCurrentWaypointResponse,
+};
 use crate::proto::keelson::interfaces::vehicle_navigation as nav;
-use crate::proto::keelson::{ControlOwnershipState, TimestampedFloat};
+use crate::proto::keelson::{ControlOwnershipState, Mission, TimestampedFloat};
 use crate::rpc::{Caller, Code, caller_attachment};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -198,6 +202,20 @@ impl StationClient {
         };
         self.call(VEHICLE_NAVIGATION, "set_navigation_target", &request)
             .map(|r: nav::NavigationTargetResponse| r.result())
+    }
+
+    /// Stores a route; [`Self::start_mission`] starts it.
+    pub fn upload_mission(&self, mission: &Mission) -> Result<MissionUploadResponse, Error> {
+        self.call(VEHICLE_MISSION, "upload_mission", mission)
+    }
+
+    /// Follows the stored route from its item `seq`.
+    pub fn start_mission(&self, seq: u32) -> Result<SetCurrentWaypointResponse, Error> {
+        let request = SetCurrentWaypointRequest {
+            timestamp: None,
+            seq,
+        };
+        self.call(VEHICLE_MISSION, "set_current_waypoint", &request)
     }
 
     /// One sample of a stream this station publishes, in percent. It steers

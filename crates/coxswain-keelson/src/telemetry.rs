@@ -74,7 +74,7 @@ fn failsafe_detail(f: pb::Failsafe) -> &'static str {
 /// Keelson 0.6 §5.2: a static-capability source declares a subject token for
 /// each at session open, whether or not this vessel will ever produce it.
 /// tests/conformance.rs checks it against what the `put` calls below reach.
-const PUBLISHED_SUBJECTS: [&str; 21] = [
+const PUBLISHED_SUBJECTS: [&str; 22] = [
     subject::LOCATION_FIX,
     subject::HEADING_TRUE_NORTH_DEG,
     subject::YAW_RATE_DEGPS,
@@ -88,6 +88,7 @@ const PUBLISHED_SUBJECTS: [&str; 21] = [
     subject::DEPTH_BELOW_TRANSDUCER_M,
     subject::EMERGENCY_STOP_STATE,
     subject::CONTROL_OWNERSHIP,
+    subject::CURRENT_MISSION_ITEM,
     subject::CONTROL_OWNERSHIP_EVENT,
     subject::ENTITY_HEALTH,
     subject::CONN_STATE,
@@ -653,6 +654,20 @@ impl TelemetryPublisher {
     }
 
     /// Coxswain-specific `conn_state` subject.
+    /// The step of the route being followed (D-041). On change and at 1 Hz;
+    /// silent when none is.
+    pub fn publish_current_mission_item(
+        &self,
+        t_wall: SystemTime,
+        item: &keelson::CurrentMissionItem,
+    ) -> Result<(), Error> {
+        let msg = keelson::CurrentMissionItem {
+            timestamp: Some(wall_to_proto(t_wall)),
+            ..*item
+        };
+        self.put(subject::CURRENT_MISSION_ITEM, COXSWAIN, seal(t_wall, &msg))
+    }
+
     /// Who controls `state.group` (D-041). On change and at 1 Hz.
     pub fn publish_control_ownership(
         &self,

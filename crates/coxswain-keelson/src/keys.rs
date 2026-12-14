@@ -75,6 +75,8 @@ pub mod subject {
     pub const YAW_RATE_DEGPS_SETPOINT: &str = "yaw_rate_degps_setpoint";
     /// keelson.EmergencyStopState (D-041).
     pub const EMERGENCY_STOP_STATE: &str = "emergency_stop_state";
+    /// keelson.CurrentMissionItem (D-041).
+    pub const CURRENT_MISSION_ITEM: &str = "current_mission_item";
     /// keelson.EntityHealth.
     pub const ENTITY_HEALTH: &str = "entity_health";
     /// keelson.ControlOwnershipState, per control group (D-041).
@@ -225,6 +227,10 @@ mod tests {
         (
             subject::CONTROL_OWNERSHIP_EVENT,
             Some("keelson.ControlOwnershipEvent"),
+        ),
+        (
+            subject::CURRENT_MISSION_ITEM,
+            Some("keelson.CurrentMissionItem"),
         ),
         (subject::CONN_STATE, None),
         (subject::MANIFEST, None),

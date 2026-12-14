@@ -11,7 +11,7 @@ coxswain-contract = { path = "../coxswain-contract" }
 # messages onto Keelson subjects, so it needs the decoded type.
 coxswain-n2k = { path = "../coxswain-n2k" }
 # The native external interface (D-003). Pinned to the zenoh 1.10 line Keelson
-# 0.6.0-pre.19 moved to, and the zenohd the devcontainer ships.
+# 0.6.0-pre.20 is on, and the zenohd the devcontainer ships.
 zenoh = "1.10"
 # The RPC attachment's wire format (Keelson spec 3.8): its string map is
 # serialized by zenoh-ext, and the Python and TypeScript SDKs do the same.

@@ -20,13 +20,14 @@ use std::time::{Duration, Instant};
 mod station;
 
 use coxswain_contract::{ClaimantId, ConnState, GeoPoint};
+use coxswain_hosted::mission::waypoint;
 use coxswain_keelson::proto::core::Envelope;
-use coxswain_keelson::proto::keelson::EmergencyStopState;
 use coxswain_keelson::proto::keelson::emergency_stop_state::State;
 use coxswain_keelson::proto::keelson::interfaces::ErrorResponse;
 use coxswain_keelson::proto::keelson::interfaces::common::CommandResult;
 use coxswain_keelson::proto::keelson::interfaces::emergency_stop::StopRequest;
 use coxswain_keelson::proto::keelson::interfaces::vehicle_control::ControlAxis;
+use coxswain_keelson::proto::keelson::{CurrentMissionItem, EmergencyStopState, Mission};
 use coxswain_keelson::rpc::Code;
 use coxswain_keelson::{
     ConnEventCause, ControlAxisName, Error, Failsafe, Observer, StateUpdate, StationClient, mapping,
@@ -571,6 +572,56 @@ fn conn_events_end_to_end() {
     };
     assert_eq!(lost.cause, ConnEventCause::HolderLost);
     assert_eq!(lost.conn, ConnState::Unheld);
+}
+
+/// A route uploaded and started over the bus moves her, and says which step
+/// she is on (D-041).
+#[test]
+fn route_end_to_end() {
+    let h = Harness::spawn("route");
+    let client = bring_up(&h);
+    let session = h.client_session();
+    let items = session
+        .declare_subscriber(format!(
+            "{BASE_PATH}/@v0/{VESSEL_ID}/pubsub/current_mission_item/coxswain"
+        ))
+        .wait()
+        .unwrap();
+    let here = h
+        .wait_for(BRING_UP, "a position", |s| s.position().is_some())
+        .position()
+        .unwrap();
+    let frame = LocalFrame::new(here);
+    let at = |n, e| {
+        let p = frame.to_geo(n, e);
+        waypoint(p.lat_rad.to_degrees(), p.lon_rad.to_degrees())
+    };
+    let mission = Mission {
+        items: vec![at(12.0, 0.0), at(200.0, 0.0)],
+    };
+    client.set_cruise_speed(1.5).unwrap();
+    let up = client.upload_mission(&mission).unwrap();
+    assert_eq!(up.result(), CommandResult::Accepted);
+    assert!(items.try_recv().unwrap().is_none(), "nothing runs yet");
+    let started = client.start_mission(0).unwrap();
+    assert_eq!(started.result(), CommandResult::Accepted);
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + BRING_UP;
+    while seen.last() != Some(&1) {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| panic!("saw only {seen:?}"));
+        if let Ok(Some(sample)) = items.recv_timeout(remaining) {
+            let envelope = Envelope::decode(sample.payload().to_bytes().as_ref()).unwrap();
+            let item = CurrentMissionItem::decode(envelope.payload.as_slice()).unwrap();
+            assert_eq!(item.total_items, 2);
+            assert_eq!(item.item, Some(mission.items[item.seq as usize]));
+            if seen.last() != Some(&item.seq) {
+                seen.push(item.seq);
+            }
+        }
+    }
+    assert_eq!(seen, [0, 1]);
 }
 
 #[test]
