@@ -8,16 +8,16 @@
 //! without gets drift-and-reapproach instead, since chasing a point hold it
 //! cannot deliver just wastes the analysis. Pure except for path progress:
 //! the current segment index, the station-keeping hold heading, and the
-//! drift/approach regime persist across ticks, and a changed setpoint resets
-//! all three.
+//! drift/approach regime persist across ticks. A changed setpoint resets the
+//! last two; only a different path resets the segment.
 
 #![no_std]
 
 use core::f64::consts::PI;
 
 use coxswain_contract::{
-    ActuationCapability, ForceDemand, GeoPoint, GuidanceReference, ModelParams, Setpoint,
-    Timestamp, VesselConfig, VesselState,
+    ActuationCapability, BoundedList, ForceDemand, Fossen3DofParams, GeoPoint, GuidanceReference,
+    ModelParams, Setpoint, Timestamp, VesselConfig, VesselState,
 };
 use coxswain_model::LocalFrame;
 
@@ -47,8 +47,8 @@ const REFERENCE_GAP_S: f64 = 1.0;
 /// Surge speed-error time constant when Fossen coefficients are available.
 const TAU_U_S: f64 = 2.0;
 
-/// Fallback heading gains under ConstantVelocity: the same numbers the
-/// Fossen branch derives from the example-scale inertia
+/// Fallback heading gains under ConstantVelocity: what the Fossen branch
+/// derived for the example vessel before D-042, yaw inertia
 /// Izz - N_rdot = 175 kg m^2 (kp = 175 * 0.5^2, kd = 2 * 1 * 0.5 * 175).
 const FALLBACK_KP_PSI: f64 = 43.75;
 const FALLBACK_KD_PSI: f64 = 175.0;
@@ -99,11 +99,67 @@ const ZERO_DEMAND: ForceDemand = ForceDemand {
 #[derive(Copy, Clone, Debug)]
 struct Gains {
     kp_psi: f64,
+    /// The yaw damping the heading loop is designed to have: under Fossen,
+    /// the controller supplies what the hull does not (`SwayYaw`).
     kd_psi: f64,
+    /// The hull's sway-yaw dynamics on a straight run; None under the
+    /// fallback, which knows no hull, so kd_psi is the gain itself.
+    sway_yaw: Option<SwayYaw>,
     kp_u: f64,
     /// Surge feedforward per m/s of speed reference; -x_u under Fossen,
     /// zero under the fallback.
     ff_u: f64,
+}
+
+/// The model's sway-yaw block linearized about a straight run at surge u,
+/// the same terms coxswain-model integrates (D-042): N(u) [v r]' with
+///   N_vv = d_v - u+ Y_uv          N_vr = m_u u - u+ Y_ur
+///   N_rv = (m_v - m_u) u - u+ N_uv  N_rr = d_r + m_s u - u+ N_ur
+/// where u+ = max(u, 0), m_s the symmetrized sway-yaw inertia, and the
+/// m_u, m_v, m_s terms the Coriolis part (the Munk moment is N_rv's).
+#[derive(Copy, Clone, Debug)]
+struct SwayYaw {
+    d_v: f64,
+    d_r: f64,
+    m_u: f64,
+    m_v: f64,
+    m_s: f64,
+    y_uv: f64,
+    y_ur: f64,
+    n_uv: f64,
+    n_ur: f64,
+}
+
+impl SwayYaw {
+    fn new(p: &Fossen3DofParams) -> Self {
+        Self {
+            d_v: -p.y_v,
+            d_r: -p.n_r,
+            m_u: p.mass_kg - p.x_udot,
+            m_v: p.mass_kg - p.y_vdot,
+            m_s: p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot),
+            y_uv: p.y_uv,
+            y_ur: p.y_ur,
+            n_uv: p.n_uv,
+            n_ur: p.n_ur,
+        }
+    }
+
+    /// The hull's own yaw damping at surge u once sway has settled: N_rr,
+    /// less what sway takes away (the Schur complement of the block).
+    /// Negative where the hull is unstable on a straight course.
+    fn yaw_damping(&self, u: f64) -> f64 {
+        let a = u.max(0.0);
+        let n_vv = self.d_v - a * self.y_uv;
+        let n_vr = self.m_u * u - a * self.y_ur;
+        let n_rv = (self.m_v - self.m_u) * u - a * self.n_uv;
+        let n_rr = self.d_r + self.m_s * u - a * self.n_ur;
+        if n_vv > 0.0 {
+            n_rr - n_rv * n_vr / n_vv
+        } else {
+            n_rr
+        }
+    }
 }
 
 pub struct Guidance {
@@ -116,6 +172,9 @@ pub struct Guidance {
     last: Option<Setpoint>,
     /// FollowPath progress: the active segment runs path[seg] -> path[seg+1].
     seg: usize,
+    /// The path `seg` is progress on. Kept through other setpoints, so that a
+    /// failsafe or a change of speed does not restart it.
+    path: Option<BoundedList<GeoPoint, 16>>,
     /// Station-keeping near zone: heading captured on zone entry and held.
     hold_heading: Option<f64>,
     /// When guidance last ran, so a turn order can continue from the
@@ -136,15 +195,25 @@ impl Guidance {
     pub fn new(config: &VesselConfig, capability: ActuationCapability) -> Self {
         let gains = match config.estimator.model {
             ModelParams::Fossen3Dof(p) => {
-                // Yaw loop N = kp e - kd r on I r_dot = N + N_r r with
-                // I = Izz - N_rdot: wn = sqrt(kp / I) gives kp = I wn^2, and
-                // 2 zeta wn I = kd (plus damping) gives kd = 2 zeta wn I.
-                // The plant's own N_r is deliberately not credited: at
-                // cruise speed the sway-yaw Coriolis coupling
-                // (m_v - m_u) u v acts as anti-damping of comparable size
-                // (crediting N_r gave 21 % overshoot on the closed-loop
-                // heading step), so N_r stays as margin against it.
-                let i_r = p.izz_kg_m2 - p.n_rdot;
+                // Yaw loop N = kp e - kd r on I r_dot = N - d(u) r, with I
+                // the yaw inertia once sway follows (the Schur complement
+                // of M's sway-yaw block) and d(u) the hull's own yaw
+                // damping at that speed once sway has settled (`SwayYaw`):
+                // wn = sqrt(kp / I) gives kp = I wn^2, and
+                // 2 zeta wn I = kd + d(u) gives the damping to supply.
+                // Where the Munk moment wins, d(u) is negative and the
+                // controller makes up for it, from the gyro: feeding the
+                // sway estimate forward held no better than 2.5 degrees, as
+                // it carries heading-estimate error (diary 2026-12-12).
+                //
+                // The two limits do not hold together: sway is not much
+                // faster than wn. The loop is stable at every speed but
+                // slower than designed, most astern; the closed-loop test
+                // pins what it achieves. Tuning on the whole sway-yaw
+                // block waits for identification.
+                let m_v = p.mass_kg - p.y_vdot;
+                let m_c = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
+                let i_r = p.izz_kg_m2 - p.n_rdot - m_c * m_c / m_v;
                 let kp_psi = i_r * WN_PSI_RADPS * WN_PSI_RADPS;
                 let kd_psi = 2.0 * ZETA_PSI * WN_PSI_RADPS * i_r;
                 // Surge loop with ff = -X_u u_ref cancelling steady damping:
@@ -154,6 +223,7 @@ impl Guidance {
                 Gains {
                     kp_psi,
                     kd_psi,
+                    sway_yaw: Some(SwayYaw::new(&p)),
                     kp_u,
                     ff_u: -p.x_u,
                 }
@@ -161,6 +231,7 @@ impl Guidance {
             ModelParams::ConstantVelocity => Gains {
                 kp_psi: FALLBACK_KP_PSI,
                 kd_psi: FALLBACK_KD_PSI,
+                sway_yaw: None,
                 kp_u: FALLBACK_KP_U,
                 ff_u: 0.0,
             },
@@ -175,6 +246,7 @@ impl Guidance {
             capability,
             last: None,
             seg: 0,
+            path: None,
             hold_heading: None,
             last_tick: None,
             max_turn_lead_rad: saturating_error.min(MAX_TURN_LEAD_RAD),
@@ -190,12 +262,21 @@ impl Guidance {
         self.reference
     }
 
+    /// The leg of the path followed in the last tick, from `path[leg]` to the
+    /// next point; at the final point, the last index. `None` if the last tick
+    /// followed no path.
+    pub fn leg(&self) -> Option<usize> {
+        match self.last {
+            Some(Setpoint::FollowPath { .. }) => Some(self.seg),
+            _ => None,
+        }
+    }
+
     /// One control tick: the effective setpoint plus the current state
     /// estimate, out comes the force demand. Pure except for path progress.
     pub fn tick(&mut self, setpoint: &Setpoint, state: &VesselState) -> ForceDemand {
         if self.last != Some(*setpoint) {
             self.last = Some(*setpoint);
-            self.seg = 0;
             self.hold_heading = None;
             self.drifting = false;
         }
@@ -243,6 +324,10 @@ impl Guidance {
             }
             Setpoint::StationKeep { position } => self.station_keep(*position, state),
             Setpoint::FollowPath { path, speed_mps } => {
+                if self.path != Some(*path) {
+                    self.path = Some(*path);
+                    self.seg = 0;
+                }
                 self.follow_path(path.as_slice(), *speed_mps, state)
             }
             // Manual helm: no control law, the demanded tau goes straight to
@@ -262,8 +347,19 @@ impl Guidance {
     /// on the yaw rate's error from the reference's own rate (D-039).
     fn yaw_demand_at_rate(&mut self, psi_ref: f64, rate_ref: f64, state: &VesselState) -> f64 {
         self.reference.heading_rad = Some(wrap_pi(psi_ref));
+        let kd = self.kd_psi_at(state.velocity.surge_mps);
         self.gains.kp_psi * wrap_pi(psi_ref - state.pose.heading_rad)
-            - self.gains.kd_psi * (state.velocity.yaw_rate_radps - rate_ref)
+            - kd * (state.velocity.yaw_rate_radps - rate_ref)
+    }
+
+    /// The yaw damping to supply at surge u: the design damping less what
+    /// the hull has of its own, never negative (see `new`). Without a surge
+    /// estimate, the design damping.
+    fn kd_psi_at(&self, u: f64) -> f64 {
+        match &self.gains.sway_yaw {
+            Some(hull) if u.is_finite() => (self.gains.kd_psi - hull.yaw_damping(u)).max(0.0),
+            _ => self.gains.kd_psi,
+        }
     }
 
     /// P on speed error plus damping-balance feedforward (see `new`).
@@ -444,13 +540,20 @@ mod tests {
     fn example() -> Fossen3DofParams {
         Fossen3DofParams {
             mass_kg: 210.0,
-            izz_kg_m2: 95.0,
+            izz_kg_m2: 118.1,
             x_udot: -18.0,
-            y_vdot: -140.0,
-            n_rdot: -80.0,
+            y_vdot: -72.8,
+            n_rdot: -2.9,
             x_u: -35.0,
-            y_v: -220.0,
-            n_r: -110.0,
+            y_v: -46.1,
+            n_r: -19.5,
+            x_g_m: 0.0,
+            y_rdot: -18.5,
+            n_vdot: -36.5,
+            y_uv: -80.2,
+            y_ur: 46.3,
+            n_uv: -12.6,
+            n_ur: -82.7,
         }
     }
 
@@ -465,6 +568,7 @@ mod tests {
             },
             supervisor: SupervisorConfig {
                 claimant_heartbeat: Duration::from_millis(500),
+                stream_stale_after: Duration::from_millis(500),
                 conn_grant_default: ConnGrantDefault::None,
                 position_degraded_after: Duration::from_secs(2),
                 low_voltage_v: 11.5,
@@ -539,7 +643,7 @@ mod tests {
         };
         let d = g.tick(&sp, &state(-170_f64.to_radians(), 0.0, 0.0));
         // Short way from -170 to +170 deg is -20 deg, a turn to port.
-        let expected = FALLBACK_KP_PSI * (-20_f64).to_radians();
+        let expected = g.gains.kp_psi * (-20_f64).to_radians();
         assert!((d.yaw_nm - expected).abs() < 1e-9, "yaw {}", d.yaw_nm);
     }
 
@@ -609,6 +713,101 @@ mod tests {
         }
     }
 
+    /// Guidance writes the sway-yaw block out by hand (D-020 keeps the model
+    /// to its two consumers); it must be the block the model integrates.
+    #[test]
+    fn hull_yaw_damping_is_the_models() {
+        // The example, and one with its centre of gravity off midship.
+        let aft = Fossen3DofParams {
+            x_g_m: -0.3,
+            izz_kg_m2: 118.1 + 210.0 * 0.09,
+            ..example()
+        };
+        for p in [example(), aft] {
+            let model = coxswain_model::Fossen3Dof::new(&p).unwrap();
+            let hull = SwayYaw::new(&p);
+            let m_c = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
+            let (m_v, m_r) = (p.mass_kg - p.y_vdot, p.izz_kg_m2 - p.n_rdot);
+            for u in [-1.5, 0.5, 1.0, 2.0, 3.0] {
+                // N = -M J on the sway-yaw block.
+                let j = model.jacobian_nu(nalgebra::Vector3::new(u, 0.0, 0.0));
+                let n = |i: usize, k: usize| {
+                    let row = if i == 1 { [m_v, m_c] } else { [m_c, m_r] };
+                    -(row[0] * j[(1, k)] + row[1] * j[(2, k)])
+                };
+                let expected = n(2, 2) - n(2, 1) * n(1, 2) / n(1, 1);
+                let got = hull.yaw_damping(u);
+                assert!((got - expected).abs() < 1e-9, "u {u}: {got} vs {expected}");
+            }
+        }
+    }
+
+    /// The slowest decay of the linear heading loop on a straight run at u,
+    /// over sway, yaw rate and heading, with the gains guidance applies
+    /// there.
+    fn heading_loop_decay(p: &Fossen3DofParams, u: f64) -> f64 {
+        let model = coxswain_model::Fossen3Dof::new(p).unwrap();
+        let g = Guidance::new(
+            &VesselConfig {
+                estimator: EstimatorConfig {
+                    model: ModelParams::Fossen3Dof(*p),
+                    ..config().estimator
+                },
+                ..config()
+            },
+            ActuationCapability::FULL,
+        );
+        let nu = nalgebra::Vector3::new(u, 0.0, 0.0);
+        let j = model.jacobian_nu(nu);
+        let yaw = |n: f64| ForceDemand {
+            surge_n: 0.0,
+            sway_n: 0.0,
+            yaw_nm: n,
+        };
+        let b = model.nu_dot(nu, &yaw(1.0)) - model.nu_dot(nu, &yaw(0.0));
+        let (kp, kd) = (g.gains.kp_psi, g.kd_psi_at(u));
+        #[rustfmt::skip]
+        let a = nalgebra::Matrix3::new(
+            j[(1, 1)], j[(1, 2)] - b[1] * kd, -b[1] * kp,
+            j[(2, 1)], j[(2, 2)] - b[2] * kd, -b[2] * kp,
+            0.0,       1.0,                   0.0,
+        );
+        -a.complex_eigenvalues()
+            .iter()
+            .map(|e| e.re)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// What the heading loop achieves, linearized on a straight run: stable
+    /// at every speed, ahead and astern, on the example and on a hull
+    /// without D-042's terms (the old example's numbers), but slower than
+    /// the 0.5 rad/s designed for. The floors pin it where it is; raising
+    /// them is tuning, which waits for identification (TASKS).
+    #[test]
+    fn heading_loop_settles_at_every_speed() {
+        #[rustfmt::skip]
+        let diagonal = Fossen3DofParams {
+            mass_kg: 210.0, izz_kg_m2: 155.0,
+            x_udot: -18.0, y_vdot: -140.0, n_rdot: -20.0,
+            x_u: -35.0, y_v: -220.0, n_r: -110.0,
+            ..Default::default()
+        };
+        for u in [0.5, 1.0, 2.0, 3.0, 5.0] {
+            let d = heading_loop_decay(&example(), u);
+            assert!(d > 0.1, "example at {u} m/s: {d}");
+        }
+        for u in [-0.5, -1.0] {
+            let d = heading_loop_decay(&example(), u);
+            assert!(d > 0.05, "example at {u} m/s: {d}");
+        }
+        for u in [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 5.0] {
+            for p in [example(), diagonal] {
+                let d = heading_loop_decay(&p, u);
+                assert!(d > 0.01, "{p:?} at {u} m/s: {d}");
+            }
+        }
+    }
+
     // D-039: the reference starts at the heading and advances at the rate,
     // and the damping term is relative to the rate.
     #[test]
@@ -621,7 +820,7 @@ mod tests {
         assert_eq!(r.surge_mps, Some(1.0));
         // Zero heading error, so the whole demand is the rate term.
         assert!(
-            (d.yaw_nm - g.gains.kd_psi * 0.1).abs() < 1e-9,
+            (d.yaw_nm - g.kd_psi_at(0.0) * 0.1).abs() < 1e-9,
             "{}",
             d.yaw_nm
         );
@@ -872,5 +1071,33 @@ mod tests {
         // Above the floor's crossover, the ordinary clamp law dominates.
         assert!(approach_speed_ref(5.0) > STEERAGE_MPS);
         assert!(approach_speed_ref(5.0) <= APPROACH_MAX_MPS);
+    }
+
+    /// A failsafe's hold, a pause or another speed is no new path.
+    #[test]
+    fn path_progress_survives_interruption() {
+        let frame = LocalFrame::new(origin());
+        let point = |n, e| frame.to_geo(n, e);
+        let path = [point(0.0, 0.0), point(100.0, 0.0), point(100.0, 100.0)];
+        let follow = |speed_mps| Setpoint::FollowPath {
+            path: BoundedList::from_slice(&path).unwrap(),
+            speed_mps,
+        };
+        let mut g = Guidance::new(&config(), ActuationCapability::FULL);
+        assert_eq!(g.leg(), None);
+        g.tick(&follow(1.0), &state_at_distance(0.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(0));
+        g.tick(&follow(1.0), &state_at_distance(99.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(1));
+        g.tick(&Setpoint::Idle, &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), None);
+        g.tick(&follow(2.0), &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(1));
+        let other = Setpoint::FollowPath {
+            path: BoundedList::from_slice(&path[..2]).unwrap(),
+            speed_mps: 1.0,
+        };
+        g.tick(&other, &state_at_distance(50.0, 0.0, 0.0));
+        assert_eq!(g.leg(), Some(0));
     }
 }

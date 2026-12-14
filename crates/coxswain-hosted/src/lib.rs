@@ -19,10 +19,14 @@ use coxswain_guidance::Guidance;
 use coxswain_supervisor::Supervisor;
 
 mod conn_watch;
+pub mod control;
+pub mod mission;
 
 pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use coxswain_estimator::Rejection;
-pub use coxswain_supervisor::{ArmError, ClaimError, Directive, FailsafeCause};
+pub use coxswain_supervisor::{
+    ArmError, Axes, Axis, ClaimError, Directive, FailsafeCause, HelmError, Input,
+};
 
 /// One tick's outputs: the command sent to the actuator path plus the state,
 /// health, and directive it was derived from, for telemetry and tests.
@@ -38,11 +42,13 @@ pub struct TickOutput {
     /// The references guidance closed on (D-036); empty when guidance did
     /// not run (disarmed, or no state estimate).
     pub reference: GuidanceReference,
+    /// The leg of the path guidance followed; `None` if it followed none.
+    pub leg: Option<usize>,
 }
 
 /// The composed core: one estimator, one guidance, one supervisor, driven by
 /// `tick`. Claimant calls forward to the supervisor; measurements forward to
-/// the estimator; power and the holder's setpoint are cached latest-wins.
+/// the estimator; power is cached latest-wins.
 pub struct Core {
     estimator: Estimator,
     guidance: Guidance,
@@ -52,8 +58,6 @@ pub struct Core {
     /// tau-direct behavior.
     allocator: Option<Allocator>,
     power: PowerStatus,
-    /// The holder's latest setpoint since it was granted the conn (D-040).
-    setpoint: Option<Setpoint>,
 }
 
 impl Core {
@@ -86,7 +90,6 @@ impl Core {
                 t: Timestamp::from_nanos(0),
                 voltage_v: f64::NAN,
             },
-            setpoint: None,
         }
     }
 
@@ -96,12 +99,14 @@ impl Core {
         self.supervisor.register(id, now)
     }
 
-    pub fn request_conn(&mut self, id: ClaimantId, now: Timestamp) -> Result<(), ClaimError> {
-        self.supervisor.request_conn(id, now)?;
-        // A grant starts clean: whatever was in force belonged to another
-        // holder, or to this one before it lost the conn.
-        self.setpoint = None;
-        Ok(())
+    /// Connects `axes` in the same step as the grant (D-041).
+    pub fn request_conn(
+        &mut self,
+        id: ClaimantId,
+        axes: Axes,
+        now: Timestamp,
+    ) -> Result<(), ClaimError> {
+        self.supervisor.request_conn(id, axes, now)
     }
 
     pub fn release_conn(&mut self, id: ClaimantId) -> Result<(), ClaimError> {
@@ -110,6 +115,17 @@ impl Core {
 
     pub fn heartbeat(&mut self, id: ClaimantId, now: Timestamp) -> Result<(), ClaimError> {
         self.supervisor.heartbeat(id, now)
+    }
+
+    /// The holder gives the conn to `to` by consent (D-041).
+    pub fn hand_over(
+        &mut self,
+        id: ClaimantId,
+        to: ClaimantId,
+        axes: Axes,
+        now: Timestamp,
+    ) -> Result<(), ClaimError> {
+        self.supervisor.hand_over(id, to, axes, now)
     }
 
     /// Frees the claimant's registry slot (D-038).
@@ -136,11 +152,41 @@ impl Core {
     /// A stop source's current state (D-037), on every frame it delivers.
     pub fn stop_report(&mut self, source: StopSource, engaged: bool, now: Timestamp) {
         self.supervisor.stop_report(source, engaged, now);
-        // Here as well as in `tick`: a stop engaged and released between
-        // two ticks still ends the setpoint.
-        if engaged {
-            self.setpoint = None;
-        }
+    }
+
+    /// An order from the holder, standing until replaced (D-041).
+    pub fn order(&mut self, id: ClaimantId, sp: Setpoint) -> Result<(), HelmError> {
+        self.supervisor.order(id, sp)
+    }
+
+    /// Connects the holder's streams, or with `Axes::NONE` disconnects them.
+    pub fn connect(&mut self, id: ClaimantId, axes: Axes, now: Timestamp) -> Result<(), HelmError> {
+        self.supervisor.connect(id, axes, now)
+    }
+
+    pub fn standing_order(&self) -> Option<Setpoint> {
+        self.supervisor.standing_order()
+    }
+
+    pub fn orders_ended(&self) -> u32 {
+        self.supervisor.orders_ended()
+    }
+
+    pub fn input(&self, axis: Axis, now: Timestamp) -> Input {
+        self.supervisor.input(axis, now)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.supervisor.stopped()
+    }
+
+    pub fn connected(&self, id: ClaimantId) -> bool {
+        self.supervisor.connected(id)
+    }
+
+    /// One sample of a claimant's stream, which is also its heartbeat.
+    pub fn sample(&mut self, id: ClaimantId, axis: Axis, value: f64, now: Timestamp) {
+        self.supervisor.sample(id, axis, value, now);
     }
 
     // Data plane.
@@ -153,15 +199,6 @@ impl Core {
         self.power = p;
     }
 
-    /// Latest-wins. Dropped unless `id` holds the conn now, and while
-    /// stopped (D-040): a stop released before the next tick would otherwise
-    /// leave a setpoint sent under it in force.
-    pub fn set_setpoint(&mut self, id: ClaimantId, sp: Setpoint) {
-        if self.supervisor.conn() == ConnState::Held(id) && !self.supervisor.stopped() {
-            self.setpoint = Some(sp);
-        }
-    }
-
     /// One control tick: estimate to `now`, run the failsafe matrix, run
     /// guidance on the directive, and feed the command back into the
     /// estimator's hydrodynamic prior. Guidance only runs armed and with a
@@ -169,16 +206,14 @@ impl Core {
     pub fn tick(&mut self, now: Timestamp) -> TickOutput {
         let state = self.estimator.state(now);
         let health = self.estimator.health(now);
-        let directive =
-            self.supervisor
-                .tick(now, &health, state.as_ref(), &self.power, self.setpoint);
-        if directive.failsafe == Some(FailsafeCause::Stop) {
-            self.setpoint = None;
-        }
-        let (demand, reference) = match (directive.arming, &state) {
+        let directive = self
+            .supervisor
+            .tick(now, &health, state.as_ref(), &self.power);
+        let (demand, reference, leg) = match (directive.arming, &state) {
             (ArmingState::Armed, Some(s)) => (
                 self.guidance.tick(&directive.setpoint, s),
                 self.guidance.reference(),
+                self.guidance.leg(),
             ),
             _ => (
                 ForceDemand {
@@ -187,6 +222,7 @@ impl Core {
                     yaw_nm: 0.0,
                 },
                 GuidanceReference::default(),
+                None,
             ),
         };
         // Allocation (D-026): the effector table cannot always deliver the
@@ -225,6 +261,7 @@ impl Core {
             directive,
             outputs,
             reference,
+            leg,
         }
     }
 }

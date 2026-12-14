@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use coxswain_contract::{
-    BoundedList, ClaimantId, ClaimantPriority, ConnGrantDefault, EffectorConfig, EffectorId,
-    EffectorKind, EstimatorConfig, Fossen3DofParams, GeoPoint, GeofenceAction, GeofenceConfig,
-    License, MAX_EFFECTORS, MAX_STOP_SOURCES, ModelParams, SensorConfig, SensorId, SensorRole,
-    StopSource, StopSourceConfig, SupervisorConfig, VesselConfig,
+    AUTONOMY, BoundedList, ClaimantId, ClaimantPriority, ConnGrantDefault, EffectorConfig,
+    EffectorId, EffectorKind, EstimatorConfig, Fossen3DofParams, GeoPoint, GeofenceAction,
+    GeofenceConfig, License, MAX_EFFECTORS, MAX_STOP_SOURCES, ModelParams, SensorConfig, SensorId,
+    SensorRole, StopSource, StopSourceConfig, SupervisorConfig, VesselConfig,
 };
 use coxswain_cyphal::{NODE_ID_MAX, SUBJECT_ID_MAX};
 
@@ -21,8 +21,9 @@ use crate::toml_model::{
 };
 use crate::types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
-    CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, Nmea0183Quirks,
-    Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION, SensorEntry,
+    CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,
+    Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION,
+    SensorEntry, StationEntry,
 };
 
 /// Board profiles (D-016): the ports a manifest may reference. A sensor's
@@ -65,7 +66,7 @@ const CRSF_BAUD_DEFAULT: u32 = 420_000;
 /// this (D-025).
 const RC_CHANNEL_COUNT: u16 = 16;
 
-/// Exactly the fields `estimator.params` must carry for `fossen_3dof`.
+/// The fields `estimator.params` must carry for `fossen_3dof`.
 const FOSSEN_FIELDS: [&str; 8] = [
     "mass_kg",
     "izz_kg_m2",
@@ -76,6 +77,11 @@ const FOSSEN_FIELDS: [&str; 8] = [
     "y_v",
     "n_r",
 ];
+
+/// The fields it may carry besides (D-042); absent is zero, the model
+/// without them.
+const FOSSEN_OPTIONAL_FIELDS: [&str; 7] =
+    ["x_g_m", "y_rdot", "n_vdot", "y_uv", "y_ur", "n_uv", "n_ur"];
 
 #[derive(Debug, PartialEq)]
 pub enum ValidateError {
@@ -101,6 +107,26 @@ pub enum ValidateError {
     /// D-025: two `[[claimant]]` entries declare the same runtime
     /// `ClaimantId`.
     DuplicateClaimantId(u16),
+    /// A `[[claimant]]`'s `caller` or `may_reset` (D-041).
+    Claimant {
+        id: u16,
+        why: &'static str,
+    },
+    /// Callers are declared and none may clear an emergency stop (D-041).
+    NobodyMayReset,
+    /// Autonomy holds the conn at boot under no caller: nobody could give it
+    /// up for it, and it is never lost (D-041).
+    BootHolderHasNoCaller,
+    /// `[helm]` maxima must be strictly positive and finite.
+    HelmMaximumNotPositive {
+        field: &'static str,
+    },
+    /// Below `STREAM_STALE_MIN_MS` a live stream would look stale, and past `claimant_heartbeat_ms`
+    /// the owner is lost first (D-041).
+    StreamStaleOutOfRange {
+        stream_stale_ms: u64,
+        claimant_heartbeat_ms: u64,
+    },
     /// D-029: a manifest declares actuation with both `[[effector]]` and
     /// `[[actuator_node]]`. They are mutually exclusive: an allocator vessel
     /// declares effectors, a direct-drive vessel declares actuator nodes.
@@ -137,6 +163,9 @@ pub enum ValidateError {
         model: &'static str,
         detail: String,
     },
+    /// Well formed, but the model refuses them: inertia that is not
+    /// positive, or damping that does not damp (D-042).
+    ParamsRejected(String),
     GeofenceTooFewVertices {
         got: usize,
     },
@@ -351,6 +380,28 @@ impl std::fmt::Display for ValidateError {
             Self::DuplicateBusId(id) => write!(f, "duplicate bus id {id:?}"),
             Self::DuplicateSensorId(id) => write!(f, "duplicate sensor id {id:?}"),
             Self::DuplicateActuatorId(id) => write!(f, "duplicate actuator_node id {id:?}"),
+            Self::StreamStaleOutOfRange {
+                stream_stale_ms,
+                claimant_heartbeat_ms,
+            } => write!(
+                f,
+                "stream_stale_ms {stream_stale_ms} must be at least {STREAM_STALE_MIN_MS} and at most \
+                 claimant_heartbeat_ms {claimant_heartbeat_ms}"
+            ),
+            Self::Claimant { id, why } => write!(f, "claimant {id}: {why}"),
+            Self::NobodyMayReset => write!(
+                f,
+                "claimants declare a caller but none has may_reset, so nobody could clear an \
+                 emergency stop"
+            ),
+            Self::BootHolderHasNoCaller => write!(
+                f,
+                "conn_grant_default is \"autonomy\" and other claimants have a caller, so claimant \
+                 0 needs one too: nobody could ask it for the conn"
+            ),
+            Self::HelmMaximumNotPositive { field } => {
+                write!(f, "helm.{field} must be strictly positive and finite")
+            }
             Self::DuplicateClaimantId(id) => write!(f, "duplicate claimant id {id}"),
             Self::ActuationDoublyDeclared => {
                 write!(
@@ -387,6 +438,9 @@ impl std::fmt::Display for ValidateError {
                 )
             }
             Self::UnknownModel(m) => write!(f, "unknown estimator.model {m:?}"),
+            Self::ParamsRejected(why) => {
+                write!(f, "estimator.params rejected by the model: {why}")
+            }
             Self::ParamsShape { model, detail } => {
                 write!(
                     f,
@@ -668,6 +722,10 @@ fn board_ports(board: &str) -> Result<Option<&'static [&'static str]>, ValidateE
         .ok_or_else(|| ValidateError::UnknownBoard(board.to_string()))
 }
 
+/// Two control ticks on either profile: a sample is judged a tick at a time,
+/// so any less makes a stream that misses one tick flicker to neutral.
+const STREAM_STALE_MIN_MS: u64 = 200;
+
 /// Keelson's own default base path.
 const KEELSON_BASE_PATH_DEFAULT: &str = "keelson";
 
@@ -895,8 +953,19 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
         )?,
     };
 
+    let (stream_stale_ms, claimant_heartbeat_ms) = (
+        m.supervisor.stream_stale_ms,
+        m.supervisor.claimant_heartbeat_ms,
+    );
+    if !(STREAM_STALE_MIN_MS..=claimant_heartbeat_ms).contains(&stream_stale_ms) {
+        return Err(ValidateError::StreamStaleOutOfRange {
+            stream_stale_ms,
+            claimant_heartbeat_ms,
+        });
+    }
     let supervisor = SupervisorConfig {
-        claimant_heartbeat: Duration::from_millis(m.supervisor.claimant_heartbeat_ms),
+        claimant_heartbeat: Duration::from_millis(claimant_heartbeat_ms),
+        stream_stale_after: Duration::from_millis(stream_stale_ms),
         conn_grant_default: match m.supervisor.conn_grant_default {
             ConnGrantToml::None => ConnGrantDefault::None,
             ConnGrantToml::Autonomy => ConnGrantDefault::Autonomy,
@@ -1073,6 +1142,8 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
     self_sufficiency(m, &bus_by_id)?;
 
     let rc = build_rc(m.rc.as_ref(), &bus_by_id, &claimant_ids)?;
+    let stations = stations(m)?;
+    let helm = build_helm(m)?;
     let base_path = m
         .manifest
         .keelson_base_path
@@ -1106,6 +1177,8 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
         actuator_nodes,
         effectors,
         rc,
+        stations,
+        helm,
     })
 }
 
@@ -1185,6 +1258,91 @@ fn claimant_priorities(
     Ok(priorities)
 }
 
+/// Keelson's `{entity_id}/{source_id}`: at least two chunks of lowercase
+/// letters, digits, `_`, `-` and `.`.
+fn valid_caller(caller: &str) -> bool {
+    caller.contains('/')
+        && caller.split('/').all(|chunk| {
+            !chunk.is_empty()
+                && chunk
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
+        })
+}
+
+/// The claimants that command over Keelson (D-041).
+fn stations(m: &ManifestToml) -> Result<BoundedList<StationEntry, 8>, ValidateError> {
+    let rc = m.rc.as_ref().and_then(|rc| rc.claimant.as_ref());
+    // Coxswain's own identity, whose liveliness token is always there: a
+    // claimant under it would never be lost.
+    let own = format!("{}/coxswain", m.manifest.vessel_id);
+    let mut callers = HashSet::new();
+    let mut stations = BoundedList::new();
+    // The supervisor registers these beside `AUTONOMY`, and RC.
+    let mut registered = 1 + usize::from(rc.is_some());
+    for c in &m.claimants {
+        let err = |why| ValidateError::Claimant { id: c.id, why };
+        let Some(caller) = c.caller.as_deref() else {
+            if c.may_reset {
+                return Err(err("may_reset needs a caller"));
+            }
+            continue;
+        };
+        if !valid_caller(caller) {
+            return Err(err(
+                "caller must be entity/source in lowercase letters, digits, '_', '-' and '.'",
+            ));
+        }
+        if caller == own || caller.starts_with(&format!("{own}/")) {
+            return Err(err("caller is the vessel's own"));
+        }
+        if !callers.insert(caller) {
+            return Err(err("caller is another claimant's"));
+        }
+        if rc.is_some_and(|rc| rc.id == c.id) {
+            return Err(err("the RC claimant cannot have a caller"));
+        }
+        registered += usize::from(ClaimantId(c.id) != AUTONOMY);
+        let too_many = ValidateError::TooMany {
+            what: "claimants",
+            max: 8,
+        };
+        if registered > 8 {
+            return Err(too_many);
+        }
+        stations
+            .push(StationEntry {
+                id: c.id,
+                caller: fx("claimant.caller", caller)?,
+                may_reset: c.may_reset,
+            })
+            .map_err(|_| too_many)?;
+    }
+    if !stations.is_empty() && !stations.iter().any(|s| s.may_reset) {
+        return Err(ValidateError::NobodyMayReset);
+    }
+    if !stations.is_empty()
+        && matches!(m.supervisor.conn_grant_default, ConnGrantToml::Autonomy)
+        && !stations.iter().any(|s| ClaimantId(s.id) == AUTONOMY)
+    {
+        return Err(ValidateError::BootHolderHasNoCaller);
+    }
+    Ok(stations)
+}
+
+fn build_helm(m: &ManifestToml) -> Result<Option<HelmEntry>, ValidateError> {
+    let Some(h) = &m.helm else { return Ok(None) };
+    for (field, value) in [("max_surge_n", h.max_surge_n), ("max_yaw_nm", h.max_yaw_nm)] {
+        if !(value.is_finite() && value > 0.0) {
+            return Err(ValidateError::HelmMaximumNotPositive { field });
+        }
+    }
+    Ok(Some(HelmEntry {
+        max_surge_n: h.max_surge_n,
+        max_yaw_nm: h.max_yaw_nm,
+    }))
+}
+
 fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
     match est.model.as_str() {
         "fossen_3dof" => {
@@ -1195,18 +1353,16 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                 });
             };
             for key in table.keys() {
-                if !FOSSEN_FIELDS.contains(&key.as_str()) {
+                if !FOSSEN_FIELDS.contains(&key.as_str())
+                    && !FOSSEN_OPTIONAL_FIELDS.contains(&key.as_str())
+                {
                     return Err(ValidateError::ParamsShape {
                         model: "fossen_3dof",
                         detail: format!("unexpected field {key:?}"),
                     });
                 }
             }
-            let get = |key: &'static str| -> Result<f64, ValidateError> {
-                let value = table.get(key).ok_or_else(|| ValidateError::ParamsShape {
-                    model: "fossen_3dof",
-                    detail: format!("missing field {key:?}"),
-                })?;
+            let number = |key: &'static str, value: &toml::Value| -> Result<f64, ValidateError> {
                 match value {
                     toml::Value::Float(v) => Ok(*v),
                     toml::Value::Integer(v) => Ok(*v as f64),
@@ -1216,7 +1372,17 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                     }),
                 }
             };
-            Ok(ModelParams::Fossen3Dof(Fossen3DofParams {
+            let get = |key: &'static str| -> Result<f64, ValidateError> {
+                let value = table.get(key).ok_or_else(|| ValidateError::ParamsShape {
+                    model: "fossen_3dof",
+                    detail: format!("missing field {key:?}"),
+                })?;
+                number(key, value)
+            };
+            let optional = |key: &'static str| -> Result<f64, ValidateError> {
+                table.get(key).map_or(Ok(0.0), |value| number(key, value))
+            };
+            let params = Fossen3DofParams {
                 mass_kg: get("mass_kg")?,
                 izz_kg_m2: get("izz_kg_m2")?,
                 x_udot: get("x_udot")?,
@@ -1225,7 +1391,17 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                 x_u: get("x_u")?,
                 y_v: get("y_v")?,
                 n_r: get("n_r")?,
-            }))
+                x_g_m: optional("x_g_m")?,
+                y_rdot: optional("y_rdot")?,
+                n_vdot: optional("n_vdot")?,
+                y_uv: optional("y_uv")?,
+                y_ur: optional("y_ur")?,
+                n_uv: optional("n_uv")?,
+                n_ur: optional("n_ur")?,
+            };
+            coxswain_model::Fossen3Dof::new(&params)
+                .map_err(|e| ValidateError::ParamsRejected(format!("{e:?}")))?;
+            Ok(ModelParams::Fossen3Dof(params))
         }
         // Accepted although the schema doc names only fossen_3dof: the
         // contract carries the variant, and the doc gains it in a later

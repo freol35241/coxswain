@@ -50,7 +50,7 @@ use coxswain_contract::{
     HealthLevel, License, ModelParams, PowerStatus, SensorConfig, SensorId, SensorRole, Setpoint,
     SupervisorConfig, Timestamp, VesselConfig, VesselState,
 };
-use coxswain_hosted::{Core, FailsafeCause};
+use coxswain_hosted::{Axes, Core, FailsafeCause};
 use coxswain_model::LocalFrame;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 
@@ -138,13 +138,20 @@ impl Rng {
 fn example() -> Fossen3DofParams {
     Fossen3DofParams {
         mass_kg: 210.0,
-        izz_kg_m2: 95.0,
+        izz_kg_m2: 118.1,
         x_udot: -18.0,
-        y_vdot: -140.0,
-        n_rdot: -80.0,
+        y_vdot: -72.8,
+        n_rdot: -2.9,
         x_u: -35.0,
-        y_v: -220.0,
-        n_r: -110.0,
+        y_v: -46.1,
+        n_r: -19.5,
+        x_g_m: 0.0,
+        y_rdot: -18.5,
+        n_vdot: -36.5,
+        y_uv: -80.2,
+        y_ur: 46.3,
+        n_uv: -12.6,
+        n_ur: -82.7,
     }
 }
 
@@ -208,6 +215,7 @@ fn config(seed: u64) -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_secs(1),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: POSITION_DEGRADED_AFTER,
             low_voltage_v: 12.4,
@@ -331,7 +339,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
                 // A request counts as a heartbeat whether or not it is
                 // granted (coxswain-supervisor::Supervisor::request_conn).
                 last_heartbeat[i] = Some(now);
-                if core.request_conn(id, now).is_ok() {
+                if core.request_conn(id, Axes::NONE, now).is_ok() {
                     request_conn_ok.push(id);
                     events.push(format!("request_conn({id:?}) ok"));
                 }
@@ -351,7 +359,7 @@ fn run_seed(seed: u64) -> Result<(), String> {
         for (i, &id) in claimants.iter().enumerate() {
             if registered[i] && rng.chance(odds::SETPOINT) {
                 let sp = random_setpoint(&mut rng);
-                core.set_setpoint(id, sp);
+                let _ = core.order(id, sp);
                 events.push(format!("setpoint({id:?}) = {sp:?}"));
             }
         }

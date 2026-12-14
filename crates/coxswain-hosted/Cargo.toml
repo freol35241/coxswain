@@ -56,6 +56,9 @@ libc = "0.2"
 coxswain-model = { path = "../coxswain-model" }
 # The integration tests compile the example vessel manifest themselves.
 coxswain-manifest = { path = "../coxswain-manifest", features = ["std"] }
+# Decodes Keelson's RPC replies as an outside caller would; already in the
+# tree through coxswain-keelson.
+prost = "0.14"
 
 [[test]]
 name = "keelson_bus_rig"

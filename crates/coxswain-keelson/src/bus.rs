@@ -20,7 +20,7 @@ use zenoh::liveliness::LivelinessToken;
 use zenoh::pubsub::Subscriber;
 
 use crate::convert::{open, seal, wall_to_proto};
-use crate::error::Error;
+use crate::error::{Error, or_abort};
 use crate::keys::{self, COXSWAIN, subject};
 use crate::proto::foxglove::location_fix::PositionCovarianceType;
 use crate::proto::keelson::location_fix_quality::{FixType, RtkStatus};
@@ -431,7 +431,7 @@ impl KeelsonBusInput {
                 let dropped = Arc::clone(&dropped);
                 let sub = session
                     .declare_subscriber(key)
-                    .callback(move |sample| {
+                    .callback(or_abort(move |sample: zenoh::sample::Sample| {
                         let at = Instant::now();
                         match decode(subj, &sample.payload().to_bytes()) {
                             Some(s) => {
@@ -441,7 +441,7 @@ impl KeelsonBusInput {
                                 dropped.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                    })
+                    }))
                     .wait()?;
                 subscribers.push(sub);
             }
@@ -584,8 +584,8 @@ impl KeelsonBusOutput {
 }
 
 /// The far side of a keelson bus: what a simulator, or a test, uses to feed
-/// sensors and receive setpoints, the way [`crate::ClaimantClient`] is the
-/// far side of the conn protocol. Publishes under `{subject}/{sensor name}`
+/// sensors and receive setpoints, the way [`crate::StationClient`] is the
+/// far side of the command interface. Publishes under `{subject}/{sensor name}`
 /// on the bus entity, the source id a simulator authoring its own vessel may
 /// use (Keelson 0.6 §2.1.2), and declares a producer token per sensor.
 pub struct KeelsonBusPeer {

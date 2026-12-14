@@ -3,7 +3,7 @@
 # ============================================================
 
 [manifest]
-schema_version = 10          # firmware refuses unknown major versions
+schema_version = 12          # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 name           = "Example"
 revision       = 7          # monotonically increasing per vessel
@@ -225,14 +225,26 @@ heading = ["mag_main", "gyro_retrofit"]   # fusion priority order; provisional, 
 # validates this table against the shape `estimator.model` selects, and knows
 # nothing else about it. Identification output, not hand-authored.
 [estimator.params]
+# The example hull is invented: L 3.0 m, B 1.2 m, T 0.15 m. Sway-yaw added
+# mass and lift from Clarke et al. (1983) less their Coriolis part, damping
+# at rest from cross-flow drag at 0.2 m/s and 0.1 rad/s, Cd 1 (D-042).
+# izz_kg_m2 is about the origin, midship, not the centre of gravity; with
+# x_g_m off zero it includes mass_kg * x_g_m^2. The model couples sway and
+# yaw by the mean of y_rdot and n_vdot.
 mass_kg   = 210.0
-izz_kg_m2 = 95.0
+izz_kg_m2 = 118.1
 x_udot    = -18.0     # added mass
-y_vdot    = -140.0
-n_rdot    = -80.0
-x_u       = -35.0     # linear damping
-y_v       = -220.0
-n_r       = -110.0
+y_vdot    = -72.8
+n_rdot    = -2.9
+y_rdot    = -18.5     # sway-yaw added mass (D-042)
+n_vdot    = -36.5
+x_u       = -35.0     # linear damping at rest
+y_v       = -46.1
+n_r       = -19.5
+y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)
+y_ur      = 46.3
+n_uv      = -12.6
+n_ur      = -82.7
 
 # ------------------------------------------------------------
 # Supervisor: minimal timing/authority constants that must exist
@@ -242,6 +254,7 @@ n_r       = -110.0
 
 [supervisor]
 claimant_heartbeat_ms   = 1000    # remote claimant staleness bound
+stream_stale_ms         = 500     # a silent stream (RC sticks) goes neutral
 conn_grant_default      = "none"  # none | autonomy: who may hold conn at boot
 position_degraded_after_ms = 3000 # GNSS silence before degraded mode
 low_voltage_v           = 12.4

@@ -823,9 +823,9 @@ failsafe or geofence station-keep publishes its own references. Idle,
 DirectEffort, the drift regime, and the near zone's speed have no reference and
 publish nothing on that subject. The subject liveliness tokens stay up
 throughout (Keelson 0.6 §5.2). No yaw-rate setpoint: the heading PD has no
-explicit rate reference. Both subjects are registered on Keelson dev but not
-at the pinned 0.6.0-pre.19, so they are coxswain-specific until the pin moves,
-like `thrust_newton_setpoint` (D-034).
+explicit rate reference. Both subjects were registered on Keelson dev but not
+at the then pinned 0.6.0-pre.19; 0.6.0-pre.20 registers them, as it does
+`thrust_newton_setpoint` (D-034).
 
 ## D-037: A stop is a supervisor input, not a claimant verb; recovery is a declared claimant
 
@@ -987,8 +987,8 @@ per second like the rest of that message. Keelson's unit for rate of turn
 is degrees per second; the adapter converts when Keelson's setpoint carries
 one. Telemetry follows D-036: the advancing heading reference is published
 as the heading setpoint, and the rate as `yaw_rate_degps_setpoint` under
-`coxswain/guidance`. That subject is not registered at the pinned
-0.6.0-pre.19, so it is coxswain-specific until it is.
+`coxswain/guidance`. That subject was not registered at the then pinned
+0.6.0-pre.19; 0.6.0-pre.20 registers it.
 
 ## D-040: The RC claimant is not claimable from the bus; a grant starts without a setpoint
 
@@ -1018,16 +1018,291 @@ setpoint an armed vessel gets `Idle`, one stream period for a claimant already
 streaming. Keelson's rule 8 (a displaced order never resumes by itself) asks
 the same.
 
+## D-041: Keelson's emergency stop and control ownership are the bus's only way to command
+
+Status: accepted. Implements keelson #487 (`emergency_stop/v1`), #488 (the
+`caller` attachment) and #489 (`control_ownership/v1`). Amends D-035,
+D-037, D-038 and D-040 where said below.
+
+**Pin.** D-035 waits for Keelson to merge a conn interface. This one is built
+before that, against #489 at `e285d1e`, on the branch `keelson-control`. The
+branch merges to `main` once a Keelson pre-release has the interfaces.
+0.6.0-pre.20 has them, with the protos and interface registry unchanged from
+`e285d1e`, and is the pin.
+
+**One way in.** Coxswain is the executor `coxswain`, with one control group,
+`motion`. Owning `motion` is holding the conn, and the supervisor decides who
+does. Coxswain's own `conn_*`, `vehicle_arm` and `vehicle_disarm` RPCs and
+`pubsub/setpoint/*` are removed in the same change that serves ownership:
+two protocols at once are two doors to one conn.
+
+**Who may call.** A station is the `caller` it claims (#383 will authenticate
+it; until then the network is trusted, D-034). The manifest declares each one:
+
+- `[[claimant]] caller`, the exact `{entity_id}/{source_id}`. Keelson also
+  ranks whole entities; Coxswain does not, because a `ClaimantId` is one
+  station. An undeclared caller is refused, where today an unlisted claimant
+  gets priority 0. Nor
+  may a caller be the vessel's own `{vessel_id}/coxswain`: its token is always
+  there, so such a claimant would never be lost.
+- `[[claimant]] may_reset`, who may clear a stop. A manifest that declares a
+  caller must give it to at least one. With no caller declared anyone may
+  reset, which is Keelson's rule.
+- `[helm] max_surge_n` and `max_yaw_nm`, what a full deflection of a stream
+  demands. Without it the vessel takes no streams from the bus.
+- `[supervisor] stream_stale_ms`, when a connected stream counts as stale. At
+  most `claimant_heartbeat_ms`, or the owner would be lost first, and at least
+  200, two control ticks.
+
+Declared callers are registered at boot and stay registered, so D-038's
+inferred unregister is not needed. The RC claimant cannot have a `caller`,
+which replaces D-040's reserved list. `AUTONOMY` can, which closes driving as
+the boot holder without being declared. Schema 11.
+
+A boot grant (`conn_grant_default = "autonomy"`) must prove itself like any
+other: an `AUTONOMY` with a `caller` keeps the conn only while alive as below,
+from `claimant_heartbeat` after boot. Otherwise a station would wait on the
+consent of an owner that is not there. For the same reason a manifest with
+callers and a boot grant must give `AUTONOMY` one. Keelson starts with nobody
+in control; starting with autonomy is the manifest's declared exception.
+
+**Ownership.**
+
+| Keelson | Coxswain |
+|---|---|
+| rank | claimant priority (D-025) |
+| `request`, no owner | `request_conn` |
+| `request`, owned | pending. Never preempts, whatever the rank |
+| `release` with `to` | a new supervisor operation, `hand_over` |
+| `release` | `release_conn` |
+| `take` | `request_conn`, which preempts on higher priority |
+| `allow_takeover`, `take` for another caller | refused, `UNSUPPORTED` |
+| reflex | `ClaimantLost`, to nobody. Fallback owner `none` |
+
+`hand_over` is one operation so that a failed grant cannot cost the owner the
+conn, and it counts as a heartbeat of the new owner, whose last one may be as
+old as its request. The adapter keeps the pending request and its timeout; that is
+bookkeeping, the owner's consent and the supervisor move the conn. RC is
+published as the owner `{vessel_id}/coxswain/rc`.
+
+**Staying alive.** An owner that has connected streams is lost when one is
+silent for `claimant_heartbeat`. An owner that only gives orders is lost when
+its source-level liveliness token goes, and is refused the conn if the token
+is not there when it asks. This amends D-035's rule that the adapter keeps
+nothing alive for a station: the token is the station's own presence, and it
+vanishes if the vessel's own link drops too. Two costs, accepted: a hung
+process whose session lives keeps the conn, and after a dropped link the
+token can take zenoh's lease to go (10 s by default), during which the last
+order stands.
+
+A stream proves the station alive whoever publishes it, so an owner whose own
+program has died keeps the conn while its joystick lives: someone may still be
+steering. Not the vessel's own telemetry, which never goes silent; a mapping
+to it is refused.
+
+A token names its producer, which may be shorter than the caller's
+`source_id`: `roc-gbg/console` covers `roc-gbg/console/2`. Any prefix of the
+`source_id` counts.
+
+Coxswain must not itself go deaf. Zenoh runs callbacks on the thread that
+receives everything on a link, so a panic in one ends reception while the
+vessel drives on. An RPC handler that panics is caught and answered
+`INTERNAL`; any other bus callback that panics aborts the process, and the
+effectors' failsafes and systemd take over (D-027).
+
+Known risk: zenoh-ext 1.10 allocates whatever length a `caller` attachment
+claims, so a malformed one from any bus client can exhaust memory and kill
+the process. It comes back disarmed, and no longer stopped. Accepted on a
+trusted network (D-034) until zenoh fixes it.
+
+Keelson's section 5 forbids a token to a client that only calls RPCs, so a
+station that publishes nothing cannot own `motion` here with orders alone.
+Keelson as merged leaves such an owner undetected instead ("a token never
+seen proves nothing"); that gap is not one for Coxswain to accept.
+
+**Orders and streams.** A setpoint is now one of two things:
+
+- An order (`vehicle_navigation/v1`) stands until replaced. It survives a
+  handover and a take between stations while the vessel is armed. Disarming,
+  a stop, a connected stream, RC taking the conn, a release to nobody, or
+  losing the holder ends it, and it never resumes by itself. An order given
+  while disarmed starts on arming, but only for the holder that gave it. A
+  failsafe that leaves the vessel armed (position degraded, geofence)
+  interrupts the order and does not end it: the holder is there to change it.
+- A stream (`vehicle_control/v1` axes, RC sticks) belongs to the holder that
+  connected it. A grant with a mapping keeps the previous output until the
+  new stream's first sample, for at most `stream_stale_ms`: from the sample
+  it came from, or from when the order ended. So connecting again keeps
+  nothing alive. A stale stream is neutral. Orders are refused while streams are connected: the holder
+  disconnects them first, so an order never takes the helm out of someone's
+  hands unasked. Keelson leaves this open.
+
+This replaces D-040's rule that every grant starts without a setpoint. Its
+purpose stands: nothing a station sent before losing the conn comes back.
+
+**Emergency stop.** A second `StopSource` (D-037), replacing the planned
+`safety_state` source. Anyone may stop; only a caller with `may_reset` may
+reset, naming the latched `request_id`. The adapter holds the `request_id`;
+the supervisor sees engaged or not. The reply goes out after the tick that
+wrote the cut outputs. The source speaks when there is something to say, so
+it has no silence to judge and `stop_on_silence` does not apply.
+
+While latched, every act from the bus is refused. The owner stays the owner:
+its disconnected streams still count as its heartbeat, until the reset. RC can still take the
+conn, as it does not arrive over the bus, but cannot arm.
+
+An RC kill is not reported as a Keelson stop, since the bus could not reset
+it. It stays in health as `Stop`.
+
+Cost: if the bus dies while latched, nothing clears the stop but a restart,
+RC included. Accepted: a stop nobody can lift fails safe. A reset gesture for
+RC belongs with RC arming (TASKS).
+
+**Interfaces served**, each whole:
+
+- `emergency_stop/v1`, `control_ownership/v1`.
+- `vehicle_lifecycle/v1`: `arm`; `emergency_stop` into the same latch, under a
+  `request_id` Coxswain makes up, since the call has none; `set_mode` is `UNSUPPORTED`.
+- `vehicle_control/v1`: axes `steering` and `throttle`, as `DirectEffort`.
+- `vehicle_navigation/v1`: position target, cruise speed over ground, heading
+  order. The speed is part of an order and ends when one would; a heading
+  without one is held at rest. A target at zero speed, or without one, is
+  approached at guidance's own speed and held. A path, to a target or along
+  a route, is followed at 0.1 m/s or more, and one in force is not slowed
+  below that: it would stand near still while under way, and turned into a
+  hold it would run to the target faster. A course over ground, a speed through water, a turn rate or radius
+  and a forced turn direction are `UNSUPPORTED`.
+- `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
+  `set_current_waypoint` starts it, or resumes it, at that item, on an armed
+  vessel with no failsafe in force only. It never starts by itself, arming
+  included: started when it cannot take effect, it would set off later, on
+  arming or when the failsafe clears, from wherever she was when it was
+  started. Up to 15 waypoints, after at most one speed: the first leg
+  starts where the vessel is. Any other step, hold time, radius or altitude is
+  refused by name. A stored route survives a change of owner, not a restart,
+  and uploading leaves a running one alone. `current_mission_item` is
+  published while one runs.
+
+  Rejected: starting on `set_mode("AUTO")`, as ArduPilot does, since Coxswain
+  has no modes; and on upload, since an armed vessel would drive off.
+
+`TurnRateSpeed` (D-039) loses its way in from the bus: Keelson's turn rate is
+a way onto a heading, not an open-ended turn. Serving it needs guidance to
+stop the turn at the heading, which is separate work.
+
+**Order of work**, each a PR into `keelson-control`: protos, RPC keys, errors
+and attachment (`zenoh-ext`, for the attachment's wire format); emergency
+stop; orders and streams in the core; ownership, with the old protocol
+removed; missions.
+
+## D-042: The model carries the maneuvering terms that balance the Munk moment
+
+Status: accepted. Prompted by the heading weave (diary 2026-12-12). Amends
+D-020's model, not its rule: one model, two consumers.
+
+`Fossen3DofParams` has a diagonal M and a diagonal linear D, so the only
+sway-yaw coupling the model knows is the added-mass Coriolis term, the Munk
+moment -(m_v - m_u) u v. It is real, but on a real hull it is partly balanced
+by lift on the hull and its appendages, and the model has nothing to balance
+it with. The example hull is therefore unstable on a straight course above
+0.93 m/s, an artefact of what is missing, not a property of any hull.
+
+How MSS (Fossen's toolbox, `cybergalactic/MSS`) treats it:
+
+- Linear maneuvering models (`clarke83.m`, `Lcontainer.m`): sway and yaw are
+  one coupled block, M nu_dot + N(U) nu = tau, with total derivatives Y_v,
+  Y_r, N_v, N_r that include the linearized Coriolis terms and scale with U,
+  and a non-diagonal M (Y_rdot, N_vdot, m x_g).
+- Nonlinear model-test ships (`mariner.m`): Abkowitz polynomials, with
+  rest and speed-proportional terms side by side (Y_v v and Y_vu v u).
+- Vectorial models (`otter.m`, `osv.m`): C(nu) from the full M, damping from
+  panel-code data plus cross-flow drag. The Otter drops the sway-yaw
+  added-mass Coriolis terms "to avoid retaining unbalanced Munk-moment
+  contributions without the complementary terms", which is this problem.
+
+**Proposal.** Keep the vectorial form, and add what balances the Munk
+moment:
+
+- **M** gains the sway-yaw off-diagonals, m x_g - Y_rdot and m x_g - N_vdot,
+  and the body origin stays midship with x_g allowed off it. M is inverted
+  once in `new`.
+- **C(nu)** comes from the full momenta p = M nu, as MSS's `m2c` does for
+  3-DOF, on the symmetrized M. It stays skew-symmetric, so workless.
+- **D(u) = D_0 + max(u, 0) D_1** (astern settled below). D_0 is today's diagonal, the damping at rest that
+  station keeping and drift run on. D_1 is a speed-proportional sway-yaw
+  block (Y_uv, Y_ur, N_uv, N_ur), the hull's lift. Since C already carries the
+  Munk moment, D_1 is the total derivatives less their Coriolis part, so
+  nothing is counted twice.
+- **Parameters**: `Fossen3DofParams` gains `x_g_m`, `y_rdot`, `n_vdot`,
+  `y_uv`, `y_ur`, `n_uv`, `n_ur`. All default to zero, which is today's model
+  exactly. Same model name, schema version bump.
+- **Consumers** (D-020): the model's `nu_dot` and its Jacobian, which the
+  estimator and simulator call unchanged. Guidance derives its heading
+  damping from the linearized sway-yaw block at the current surge speed:
+  the yaw damping that settled sway adds or removes, the Schur complement of
+  the 2x2 block. That replaces the Munk-only u^2 schedule found for the weave,
+  and is zero or negative for a hull that is stable on its own. Closed form,
+  no allocation.
+
+Rejected: the lumped linear form, N(U) = U N'. It has no damping at rest and
+is linearized about straight-ahead motion, which station keeping and drift
+are not. Also rejected: constant Y_r and N_v added to D (this entry's first
+draft), right at one speed only.
+
+**Where the numbers come from.** Parameters stay identification output
+(manifest schema). Clarke et al. (1983) gives every new coefficient from main
+dimensions, but small craft are outside its data: for two plausible 210 kg
+hulls (L 3.0 to 3.5 m, B/T 8 to 11 against about 2 to 4 for the ships it was
+fitted to), Y_rdot changes sign between them and the straight-line stability
+index is near zero for both, one stable and one not. It can seed numbers; it
+cannot settle whether a small hull is stable. The conversion from Clarke's
+total derivatives to D_1 is a tool, and lives with the analysis notebooks,
+outside this repo.
+
+Settled on acceptance:
+
+- **Astern**: the lift block is on ahead only, D(u) = D_0 + max(u, 0) D_1.
+  Astern speeds are low and the coefficients for them rarely known.
+- **The example vessel**: an invented hull, L 3.0 m, B 1.2 m, T 0.15 m, yaw
+  radius of gyration L/4. Sway-yaw added mass and D_1 from Clarke less the
+  added-mass Coriolis part. D_0 from cross-flow drag on the hull's side, Cd 1,
+  linearized at 0.2 m/s sway and 0.1 rad/s yaw: the damping at rest is small,
+  and nothing measures it. Surge and mass are unchanged. The hull is stable on
+  a straight course to about 2 m/s and not from 2.5 m/s; that is what the
+  numbers say, and guidance copes with it, as it would on a real hull.
+- **Passivity** holds for D_0 alone; the model's test says so. A
+  non-symmetric D_1 feeding energy in is how a hull loses its straight-line
+  stability.
+
+Amended after review:
+
+- **The sway-yaw added mass is symmetric**: the model couples by
+  m x_g - (Y_rdot + N_vdot) / 2. An ideal fluid makes Y_rdot and N_vdot
+  equal; Clarke's regression does not, and its difference is scatter. With
+  M non-symmetric, C and D_0 did not keep the energy from rising (by 9 %
+  on the example with little damping), so passivity was a margin, not a
+  property. The example's stability crossing is unchanged.
+- **Valid parameters are the model's to say.** `Fossen3Dof::new` also
+  rejects damping that does not damp (D_0's diagonal not negative, Y_uv
+  positive, anything not finite), and the manifest compiler asks it, so
+  guidance never derives gains from parameters the estimator would refuse.
+- **The heading loop is stable but slower than designed.** Guidance's
+  design takes sway as following instantly for the inertia and as settled
+  for the damping; on the example sway is about as fast as the loop. The
+  linear loop decays at 0.12 to 0.23 /s ahead against the 0.5 designed,
+  0.06 at 1 m/s astern, and on a hull without these terms 0.02 at 5 m/s.
+  A guidance test pins those floors. Tuning on the whole sway-yaw block
+  waits for identification.
+
 ## Open questions (not yet decided)
 
+- Whether any order given while disarmed should take effect on arming. A
+  heading, speed or target set disarmed sets her off when she is armed; a
+  route may not be started disarmed (D-041). One rule for all orders, either
+  way, would replace the exception.
 - Fusion priority list vs explicit per-sensor noise parameters in the manifest
   (deferred to the estimator per D-022)
 - Dual-antenna GNSS heading (sensor pairing concept in the schema)
-- Conn RPC keys predate Keelson 0.6's `@rpc/{interface}/{version}/...` shape.
-  They stay until Keelson standardizes a conn interface; the adapter then
-  serves that interface's keys (D-035). Until then no RPC interface
-  liveliness token is declared, since that key is defined by interface and
-  version.
 - Closing the speed loop on SOG rather than surge over ground, for reasons
   beyond telemetry (D-036): whether it serves path and transit speed tracking
   better, how it behaves near zero speed and in station keeping, where SOG's

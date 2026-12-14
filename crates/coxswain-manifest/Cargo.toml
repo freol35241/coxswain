@@ -10,6 +10,8 @@
 # - coxswain-contract: the compile target (D-022), serde feature for the blob.
 # - coxswain-cyphal: single source of truth for the Cyphal node-id/subject-id
 #   wire ranges the effector-output validation checks against (D-029).
+# - coxswain-model: a manifest is valid only with params the model accepts;
+#   asking the model keeps one definition of valid (D-042). std side only.
 
 [package]
 name = "coxswain-manifest"
@@ -27,6 +29,7 @@ crc = "3"
 ed25519-dalek = { version = "2", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 toml = { version = "1", optional = true }
+coxswain-model = { path = "../coxswain-model", optional = true }
 
 [dev-dependencies]
 # Self dev-dependency so the golden-file tests see the std API even when the
@@ -37,7 +40,7 @@ coxswain-manifest = { path = ".", features = ["std"] }
 # Default is the no_std blob reader only; "std" adds TOML parsing, validation,
 # compilation, signing, and the host tool.
 default = []
-std = ["dep:toml", "serde/std", "postcard/use-std", "ed25519-dalek/std", "sha2/std"]
+std = ["dep:toml", "dep:coxswain-model", "serde/std", "postcard/use-std", "ed25519-dalek/std", "sha2/std"]
 
 [[bin]]
 name = "coxswain-manifest"

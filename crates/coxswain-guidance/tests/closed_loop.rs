@@ -23,13 +23,20 @@ const TICK_S: f64 = 0.1;
 fn example() -> Fossen3DofParams {
     Fossen3DofParams {
         mass_kg: 210.0,
-        izz_kg_m2: 95.0,
+        izz_kg_m2: 118.1,
         x_udot: -18.0,
-        y_vdot: -140.0,
-        n_rdot: -80.0,
+        y_vdot: -72.8,
+        n_rdot: -2.9,
         x_u: -35.0,
-        y_v: -220.0,
-        n_r: -110.0,
+        y_v: -46.1,
+        n_r: -19.5,
+        x_g_m: 0.0,
+        y_rdot: -18.5,
+        n_vdot: -36.5,
+        y_uv: -80.2,
+        y_ur: 46.3,
+        n_uv: -12.6,
+        n_ur: -82.7,
     }
 }
 
@@ -44,6 +51,7 @@ fn config() -> VesselConfig {
         },
         supervisor: SupervisorConfig {
             claimant_heartbeat: Duration::from_millis(500),
+            stream_stale_after: Duration::from_millis(500),
             conn_grant_default: ConnGrantDefault::None,
             position_degraded_after: Duration::from_secs(2),
             low_voltage_v: 11.5,
@@ -352,7 +360,10 @@ fn follow_path_dogleg() {
         }
     }
     println!("follow path: max cross-track {max_xte:.2} m, reach times {first_reach:?}");
-    assert!(max_xte < 5.0, "max cross-track {max_xte:.2} m");
+    // 5.1 m since D-042 (4.3 before, from a heading loop close to unstable
+    // at this speed, which turned fast). Tighter needs the heading loop
+    // retuned, which waits for identification.
+    assert!(max_xte < 6.0, "max cross-track {max_xte:.2} m");
     let mut prev = -1.0;
     for (k, r) in first_reach.iter().enumerate() {
         let t = r.unwrap_or_else(|| panic!("waypoint {k} never reached"));
@@ -577,4 +588,77 @@ fn underactuated_claimant_lost_latches_and_holds() {
         max_excursion_after_settle <= 9.0,
         "excursion {max_excursion_after_settle:.2} m past the latch point"
     );
+}
+
+/// Hold north, nudged off by a yaw-rate kick, then turn to east: the heading
+/// error over the last 30 s of each phase, worst first. The kick excites the
+/// sway-yaw mode the Munk moment destabilizes; truth feedback has no noise of
+/// its own to do it.
+fn hold_then_turn(speed: f64, mut tick: impl FnMut(&Setpoint) -> VesselState) -> (f64, f64) {
+    let worst_late = |tick: &mut dyn FnMut(&Setpoint) -> VesselState, target: f64| {
+        let sp = Setpoint::HeadingSpeed {
+            heading_rad: target,
+            speed_mps: speed,
+        };
+        let mut worst = 0.0_f64;
+        for i in 0..1200 {
+            let state = tick(&sp);
+            if i >= 900 {
+                worst = worst.max(wrap_pi(target - state.pose.heading_rad).abs());
+            }
+        }
+        worst.to_degrees()
+    };
+    let hold = worst_late(&mut tick, 0.0);
+    let turn = worst_late(&mut tick, 90_f64.to_radians());
+    (hold, turn)
+}
+
+const KICK: BodyVelocity = BodyVelocity {
+    surge_mps: 0.0,
+    sway_mps: 0.0,
+    yaw_rate_radps: 0.1,
+};
+
+// The example hull is directionally unstable above 0.93 m/s and the Munk
+// moment, (m_v - m_u) u v, outgrew a heading PD tuned on yaw inertia alone
+// at 1.63 m/s (diary 2026-12-12).
+#[test]
+fn heading_holds_and_turns_across_speeds() {
+    for speed in [1.0, 2.0, 2.5, 3.0] {
+        let mut bench = Bench::new(1);
+        bench.sim.set_truth(
+            0.0,
+            BodyVelocity {
+                surge_mps: speed,
+                ..KICK
+            },
+        );
+        let (hold, turn) = hold_then_turn(speed, |sp| bench.tick(sp).0);
+        println!("full, {speed} m/s: hold {hold:.2} deg, turn {turn:.2} deg");
+        assert!(
+            hold < 1.0 && turn < 1.0,
+            "{speed} m/s: hold {hold:.2}, turn {turn:.2} deg"
+        );
+    }
+}
+
+#[test]
+fn underactuated_heading_holds_and_turns_across_speeds() {
+    for speed in [1.0, 2.0, 2.5, 3.0] {
+        let mut bench = UnderactuatedBench::new(1);
+        bench.sim.set_truth(
+            0.0,
+            BodyVelocity {
+                surge_mps: speed,
+                ..KICK
+            },
+        );
+        let (hold, turn) = hold_then_turn(speed, |sp| bench.tick(sp).0);
+        println!("rudder, {speed} m/s: hold {hold:.2} deg, turn {turn:.2} deg");
+        assert!(
+            hold < 1.0 && turn < 1.0,
+            "{speed} m/s: hold {hold:.2}, turn {turn:.2} deg"
+        );
+    }
 }

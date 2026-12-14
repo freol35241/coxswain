@@ -26,12 +26,14 @@ use serde::{Deserialize, Serialize};
 /// bumps this one also changes the blob layout. Bumped 8 -> 9 for the RC
 /// kill as a declared stop source with its required `stop_on_silence`, and
 /// the RC claimant moved to an optional `[rc.claimant]` (D-037). Bumped 9 -> 10
-/// for `[manifest] keelson_base_path` (D-038). Otherwise the bump is forced
+/// for `[manifest] keelson_base_path` (D-038). Bumped 10 -> 11 for
+/// `[supervisor] stream_stale_ms`, `[[claimant]] caller` and `may_reset`, and
+/// `[helm]` (D-041). Otherwise the bump is forced
 /// by the authored shape so a v(n) reader
 /// rejects a v(n+1) manifest and vice versa. Deliberate: pre-release, so old
 /// readers simply reject new blobs and new readers reject old ones, no
 /// migration path needed.
-pub const SCHEMA_VERSION: u16 = 10;
+pub const SCHEMA_VERSION: u16 = 12;
 
 /// Fixed-capacity UTF-8 string, zero-padded. Exists so the blob needs no
 /// allocator; 32 bytes fits every identifier the schema doc uses.
@@ -367,6 +369,22 @@ pub struct ConnNodeEntry {
     pub self_sufficient: bool,
 }
 
+/// A claimant that commands over Keelson, named by its `caller` (D-041). Its
+/// priority is in `SupervisorConfig::claimant_priorities`, like any other's.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StationEntry {
+    pub id: u16,
+    pub caller: FixedStr32,
+    pub may_reset: bool,
+}
+
+/// What a full deflection of a stream demands.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HelmEntry {
+    pub max_surge_n: f64,
+    pub max_yaw_nm: f64,
+}
+
 /// The payload of the manifest blob. `config` is what the estimator and
 /// supervisor consume (D-022); the tables carry the rest of what the
 /// manifest governs (D-018).
@@ -388,4 +406,8 @@ pub struct CompiledManifest {
     pub effectors: BoundedList<EffectorEntry, MAX_EFFECTORS>,
     /// The vessel's RC hand controller, absent if the manifest declares none.
     pub rc: Option<RcEntry>,
+    /// The stations that may command the vessel over Keelson (D-041).
+    pub stations: BoundedList<StationEntry, 8>,
+    /// Absent: no streams from the bus.
+    pub helm: Option<HelmEntry>,
 }

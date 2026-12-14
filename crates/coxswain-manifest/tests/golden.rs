@@ -46,7 +46,7 @@ fn example_compiles_and_roundtrips() {
     assert_eq!(manifest.vessel_id.as_str(), "example-vessel-01");
     assert_eq!(manifest.name.as_str(), "Example");
     assert_eq!(manifest.revision, 7);
-    assert_eq!(manifest.schema_version, 10);
+    assert_eq!(manifest.schema_version, 12);
     assert_eq!(manifest.buses.len(), 6);
     assert_eq!(manifest.sensors.len(), 7);
     assert_eq!(manifest.actuator_nodes.len(), 3);
@@ -334,7 +334,7 @@ fn rejects_wrong_role_subtable() {
 // Rule 6: fossen_3dof requires exactly the eight fields.
 #[test]
 fn rejects_fossen_params_with_missing_field() {
-    let src = patched("n_r       = -110.0\n", "");
+    let src = patched("n_r       = -19.5\n", "");
     assert!(matches!(
         expect_invalid(&src),
         ValidateError::ParamsShape {
@@ -346,7 +346,7 @@ fn rejects_fossen_params_with_missing_field() {
 
 #[test]
 fn rejects_fossen_params_with_extra_field() {
-    let src = patched("n_r       = -110.0", "n_r       = -110.0\nbogus     = 1.0");
+    let src = patched("n_r       = -19.5", "n_r       = -19.5\nbogus     = 1.0");
     assert!(matches!(
         expect_invalid(&src),
         ValidateError::ParamsShape {
@@ -354,6 +354,40 @@ fn rejects_fossen_params_with_extra_field() {
             ..
         }
     ));
+}
+
+// D-042: the sway-yaw terms are optional, and absent is zero.
+#[test]
+fn fossen_optional_fields_default_to_zero() {
+    let src = patched(
+        "y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)\n",
+        "",
+    );
+    let m = coxswain_manifest::compile(&src).unwrap();
+    let coxswain_contract::ModelParams::Fossen3Dof(p) = m.config.estimator.model else {
+        panic!("not fossen_3dof");
+    };
+    assert_eq!(p.y_uv, 0.0);
+    assert_eq!(p.n_ur, -82.7);
+}
+
+// D-042: well formed is not enough; the model must accept them.
+#[test]
+fn rejects_fossen_params_the_model_rejects() {
+    for (from, to, why) in [
+        ("n_r       = -19.5", "n_r       = 19.5", "NotDamping"),
+        (
+            "mass_kg   = 210.0",
+            "mass_kg   = -300.0",
+            "NonPositiveInertia",
+        ),
+    ] {
+        let src = patched(from, to);
+        match expect_invalid(&src) {
+            ValidateError::ParamsRejected(got) => assert_eq!(got, why),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 // Rule 6: constant_velocity takes no params table.
@@ -466,15 +500,33 @@ fn rejects_inner_loop_on_udp_bus_outside_conn_segment() {
     ));
 }
 
-// Rule 10: schema_version must be 10. A prior-version manifest (schema_version
-// 9) is rejected outright now, same doctrine as every prior bump.
+// Rule 10: schema_version must be 12. A prior-version manifest (schema_version
+// 11) is rejected outright now, same doctrine as every prior bump.
 #[test]
 fn rejects_unknown_schema_version() {
-    let src = patched("schema_version = 10", "schema_version = 9");
+    let src = patched("schema_version = 12", "schema_version = 11");
     assert_eq!(
         expect_invalid(&src),
-        ValidateError::UnsupportedSchemaVersion(9)
+        ValidateError::UnsupportedSchemaVersion(11)
     );
+}
+
+// D-041: a stream goes stale before its owner is lost, and not at once.
+#[test]
+fn stream_stale_bounds() {
+    for (ms, ok) in [
+        (0, false),
+        (199, false),
+        (200, true),
+        (1000, true),
+        (1001, false),
+    ] {
+        let src = patched(
+            "stream_stale_ms         = 500",
+            &format!("stream_stale_ms = {ms}"),
+        );
+        assert_eq!(coxswain_manifest::compile(&src).is_ok(), ok, "{ms} ms");
+    }
 }
 
 // The Keelson base path defaults to Keelson's own (D-038).
@@ -596,10 +648,10 @@ fn wrong_magic_is_rejected() {
 #[test]
 fn wrong_header_version_is_rejected() {
     let mut blob = example_blob();
-    blob[4] = 11;
+    blob[4] = 13;
     assert_eq!(
         coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())),
-        Err(ReadError::BadVersion(11))
+        Err(ReadError::BadVersion(13))
     );
 }
 
@@ -672,4 +724,110 @@ fn host_tool_compiles_and_inspects() {
     assert!(stdout.contains(compiled_hash.trim()));
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+// ------------------------------------------------------- stations (D-041)
+
+/// The example with its autonomy claimant given these fields.
+fn with_autonomy(fields: &str) -> String {
+    patched(
+        "name     = \"autonomy\"",
+        &format!("name     = \"autonomy\"\n{fields}"),
+    )
+}
+
+#[test]
+fn stations_compile() {
+    let src = with_autonomy("caller = \"sv-aurora/nav\"\nmay_reset = true")
+        + "\n[helm]\nmax_surge_n = 100.0\nmax_yaw_nm = 50.0\n";
+    let m = coxswain_manifest::compile(&src).unwrap();
+    let stations = m.stations.as_slice();
+    assert_eq!(stations.len(), 1);
+    assert_eq!(
+        (
+            stations[0].id,
+            stations[0].caller.as_str(),
+            stations[0].may_reset
+        ),
+        (0, "sv-aurora/nav", true)
+    );
+    assert_eq!(m.helm.unwrap().max_surge_n, 100.0);
+    // Survives the blob.
+    let blob = coxswain_manifest::write(&m, &seed());
+    let read = coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())).unwrap();
+    assert_eq!(read.stations, m.stations);
+    assert_eq!(read.helm, m.helm);
+
+    let m = coxswain_manifest::compile(EXAMPLE).unwrap();
+    assert!(m.stations.is_empty() && m.helm.is_none());
+}
+
+#[test]
+fn bad_stations_are_refused() {
+    for fields in [
+        "caller = \"aurora\"\nmay_reset = true",
+        "caller = \"Aurora/nav\"\nmay_reset = true",
+        "caller = \"aurora/*\"\nmay_reset = true",
+        // The vessel's own token would keep these alive for ever.
+        "caller = \"example-vessel-01/coxswain\"\nmay_reset = true",
+        "caller = \"example-vessel-01/coxswain/nav\"\nmay_reset = true",
+        "may_reset = true",
+    ] {
+        assert!(
+            matches!(
+                expect_invalid(&with_autonomy(fields)),
+                ValidateError::Claimant { id: 0, .. }
+            ),
+            "{fields}"
+        );
+    }
+    assert_eq!(
+        expect_invalid(&with_autonomy("caller = \"a/b\"")),
+        ValidateError::NobodyMayReset
+    );
+    let twice = with_autonomy("caller = \"a/b\"\nmay_reset = true")
+        + "\n[[claimant]]\nname = \"x\"\nid = 5\npriority = 0\ncaller = \"a/b\"\n";
+    assert!(matches!(
+        expect_invalid(&twice),
+        ValidateError::Claimant { id: 5, .. }
+    ));
+    // One more than the supervisor can register beside AUTONOMY.
+    let mut many = EXAMPLE.replace(
+        "name     = \"rc\"\nid       = 1\npriority = 100",
+        "name = \"x\"\nid = 99\npriority = 0",
+    );
+    many = many.replace(
+        "name     = \"autonomy\"\nid       = 0",
+        "name = \"first\"\nid = 10\ncaller = \"a/first\"\nmay_reset = true",
+    );
+    for id in 11..18 {
+        many += &format!(
+            "\n[[claimant]]\nname = \"x\"\nid = {id}\npriority = 0\ncaller = \"a/c{id}\"\n"
+        );
+    }
+    assert!(matches!(
+        expect_invalid(&many),
+        ValidateError::TooMany {
+            what: "claimants",
+            ..
+        }
+    ));
+    let anchor = "conn_grant_default      = \"none\"";
+    let boot = format!(
+        "{}\n[[claimant]]\nname = \"x\"\nid = 5\npriority = 0\ncaller = \"a/b\"\nmay_reset = true\n",
+        patched(anchor, "conn_grant_default = \"autonomy\"")
+    );
+    assert_eq!(expect_invalid(&boot), ValidateError::BootHolderHasNoCaller);
+    let named = boot.replace(
+        "name     = \"autonomy\"",
+        "name = \"autonomy\"\ncaller = \"a/nav\"",
+    );
+    assert!(coxswain_manifest::compile(&named).is_ok());
+    let helm = format!("{EXAMPLE}\n[helm]\nmax_surge_n = 0.0\nmax_yaw_nm = 50.0\n");
+    assert_eq!(
+        expect_invalid(&helm),
+        ValidateError::HelmMaximumNotPositive {
+            field: "max_surge_n"
+        }
+    );
 }

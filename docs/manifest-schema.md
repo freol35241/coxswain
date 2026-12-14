@@ -1,15 +1,19 @@
-# Coxswain Vessel Manifest: Schema Draft v0.11
+# Coxswain Vessel Manifest: Schema Draft v0.13
 
 The manifest is the per-vessel statement of what exists, where it terminates, and what
 the estimator is licensed to trust. It is authored as TOML, validated and compiled
 host-side to a signed, CRC-protected binary blob (postcard), and written to an A/B flash
 region on the conn node during commissioning. The firmware treats it as pure data.
 
-Doc revision is v0.11. The wire-facing `manifest.schema_version` bumps 9 -> 10
-for `[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
+Doc revision is v0.13. The wire-facing `manifest.schema_version` bumps 11 -> 12
+for seven optional `fossen_3dof` parameters, sway-yaw added mass and the
+lift that grows with speed (D-042); absent, each is zero. Version 11 added
+`[[claimant]] caller` and `may_reset`, `[helm]`, and
+`[supervisor] stream_stale_ms` (D-041). Version 10 added
+`[manifest] keelson_base_path` (D-038). Version 9 made the RC kill a
 declared stop source with a required `stop_on_silence` and moved the RC
-claimant to an optional `[rc.claimant]` (D-037). Both change the compiled blob
-layout. A reader rejects a blob of any other schema_version outright rather
+claimant to an optional `[rc.claimant]` (D-037). All four change the compiled
+blob layout. A reader rejects a blob of any other schema_version outright rather
 than mis-parsing it, same doctrine as every prior bump.
 
 Design rules encoded in this schema:
@@ -42,7 +46,7 @@ Design rules encoded in this schema:
 # ============================================================
 
 [manifest]
-schema_version = 10         # firmware refuses unknown major versions
+schema_version = 12         # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 # keelson_base_path = "keelson"  # optional; the vessel's Keelson key prefix
                                  # with vessel_id as the entity (D-038)
@@ -235,20 +239,31 @@ heartbeat_timeout_ms = 500
 
 # ------------------------------------------------------------
 # Claimants: conn preemption priority, higher wins (D-025).
-# id is the runtime ClaimantId a claimant registers with, not
-# compiler-assigned. A claimant absent from this table defaults to
-# priority 0.
+# id is the runtime ClaimantId, not compiler-assigned.
+#
+# A claimant with a caller commands over Keelson (D-041). The caller is
+# the station's own Keelson identity, {entity_id}/{source_id}, exactly.
+# may_reset lets it clear an emergency stop; if any claimant has a
+# caller, at least one must have may_reset.
 # ------------------------------------------------------------
 
 [[claimant]]
 name     = "autonomy"
 id       = 0
 priority = 0
+# caller    = "example-vessel-01/nav"
+# may_reset = true
 
 [[claimant]]
 name     = "rc"
 id       = 1
 priority = 100        # the hand controller outranks autonomy on request
+
+# What a full deflection of a stream demands (D-041). Optional: without
+# it the vessel takes no streams from the bus.
+# [helm]
+# max_surge_n = 150.0
+# max_yaw_nm  = 60.0
 
 # ------------------------------------------------------------
 # Estimator: which model, which promoted sensors, in what config
@@ -268,14 +283,26 @@ heading = ["mag_main", "gyro_retrofit"]   # both fused, weighted by declared std
 # validates this table against the shape `estimator.model` selects, and knows
 # nothing else about it. Identification output, not hand-authored.
 [estimator.params]
+# The example hull is invented: L 3.0 m, B 1.2 m, T 0.15 m. Sway-yaw added
+# mass and lift from Clarke et al. (1983) less their Coriolis part, damping
+# at rest from cross-flow drag at 0.2 m/s and 0.1 rad/s, Cd 1 (D-042).
+# izz_kg_m2 is about the origin, midship, not the centre of gravity; with
+# x_g_m off zero it includes mass_kg * x_g_m^2. The model couples sway and
+# yaw by the mean of y_rdot and n_vdot.
 mass_kg   = 210.0
-izz_kg_m2 = 95.0
+izz_kg_m2 = 118.1
 x_udot    = -18.0     # added mass
-y_vdot    = -140.0
-n_rdot    = -80.0
-x_u       = -35.0     # linear damping
-y_v       = -220.0
-n_r       = -110.0
+y_vdot    = -72.8
+n_rdot    = -2.9
+y_rdot    = -18.5     # sway-yaw added mass (D-042)
+n_vdot    = -36.5
+x_u       = -35.0     # linear damping at rest
+y_v       = -46.1
+n_r       = -19.5
+y_uv      = -80.2     # sway-yaw damping per m/s ahead (D-042)
+y_ur      = 46.3
+n_uv      = -12.6
+n_ur      = -82.7
 
 # ------------------------------------------------------------
 # Supervisor: minimal timing/authority constants that must exist
@@ -285,6 +312,7 @@ n_r       = -110.0
 
 [supervisor]
 claimant_heartbeat_ms   = 1000    # remote claimant staleness bound
+stream_stale_ms         = 500     # a silent stream (RC sticks) goes neutral
 conn_grant_default      = "none"  # none | autonomy: who may hold conn at boot
 position_degraded_after_ms = 3000 # GNSS silence before degraded mode
 low_voltage_v           = 12.4
@@ -432,13 +460,22 @@ max_yaw_nm         = 60.0
 - `estimator.*` references only `inner_loop` sensors of the fitting role, with no
   sensor listed twice in a set (the sets are unordered, D-032)
 - `role = "ais"` implies `license = "enrichment"` (D-014)
-- `estimator.params` matches the shape selected by `estimator.model`
+- `estimator.params` matches the shape selected by `estimator.model`, and
+  the model accepts them: for `fossen_3dof`, positive definite inertia, a
+  negative diagonal of damping at rest, `y_uv` at most zero, every value
+  finite (D-042)
 - Geofence polygon is a closed, simple, non-degenerate ring
 - No duplicate physical port claims
 - Cyphal node IDs unique per bus, sensors, actuator nodes, the conn node's own
   bus `node_id`, and Cyphal effector nodes together (D-029); Cyphal node ids and
   subject ids are within the wire ranges (`node_id` <= 127, `subject` <= 8191)
 - No duplicate claimant ids in `[[claimant]]` (D-025)
+- A `[[claimant]] caller` is at least two chunks of lowercase letters, digits,
+  `_`, `-` and `.`, unique, at most 32 bytes, not under the vessel's own
+  `{vessel_id}/coxswain`, and not the RC claimant's; `may_reset` needs one, and
+  with any caller at least one must have it (D-041)
+- `[helm]` maxima are finite and strictly positive
+- `supervisor.stream_stale_ms` is at least 200 and at most `claimant_heartbeat_ms` (D-041)
 - Effectors and `[[actuator_node]]` are not both present: they are mutually
   exclusive actuation declarations (D-029)
 - Schema version compatible with target firmware version
@@ -517,9 +554,7 @@ inline (D-018).
 **Settled since v0.2:** conn preemption is manifest-declared priority, one integer
 per claimant, higher wins; a claimant absent from `[[claimant]]` defaults to
 priority 0 (D-025). Unlike sensors, buses, and actuator nodes, a claimant's `id`
-is authored directly rather than compiler-assigned: it is the runtime `ClaimantId`
-the claimant registers with, so the manifest and the running claimant must agree
-on it out of band.
+is authored directly rather than compiler-assigned: it is the runtime `ClaimantId`.
 
 **Settled since v0.3:** the `[[effector]]` table (D-026, D-027). Per-effector kind
 (`fixed_thruster`, `rudder`; `azimuth` and `sail` schema-visible but rejected until

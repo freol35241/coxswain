@@ -35,7 +35,7 @@ fn expect_invalid(source: &str) -> ValidateError {
 fn rudderboat_compiles_and_roundtrips() {
     let manifest = coxswain_manifest::compile(RUDDERBOAT).expect("rudderboat compiles");
     assert_eq!(manifest.vessel_id.as_str(), "se-rise-rudderboat-01");
-    assert_eq!(manifest.schema_version, 10);
+    assert_eq!(manifest.schema_version, 12);
     assert_eq!(manifest.buses.len(), 3);
     assert_eq!(manifest.sensors.len(), 2);
     assert_eq!(manifest.actuator_nodes.len(), 0);
@@ -450,4 +450,22 @@ fn rejects_effectors_and_actuator_nodes_together() {
          [[claimant]]\nname     = \"autonomy\"",
     );
     assert_eq!(expect_invalid(&src), ValidateError::ActuationDoublyDeclared);
+}
+
+/// The RC claimant is on the conn node: nobody speaks for it from the bus.
+#[test]
+fn the_rc_claimant_cannot_have_a_caller() {
+    let anchor = "name     = \"rc\"";
+    let src = include_str!("rudderboat.toml");
+    assert!(src.contains(anchor));
+    let src = src.replace(
+        anchor,
+        &format!("{anchor}\ncaller = \"a/b\"\nmay_reset = true"),
+    );
+    assert!(matches!(
+        coxswain_manifest::compile(&src),
+        Err(coxswain_manifest::CompileError::Invalid(
+            coxswain_manifest::ValidateError::Claimant { id: 1, .. }
+        ))
+    ));
 }

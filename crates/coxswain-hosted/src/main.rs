@@ -20,7 +20,7 @@ use std::time::{Instant, SystemTime};
 
 use coxswain_contract::{
     ClaimantId, EffectorKind, GeoPoint, License, Measurement, ModelParams, PowerStatus, SensorId,
-    SensorRole, Setpoint, StopSource, Timestamp, VesselState,
+    SensorRole, StopSource, Timestamp, VesselState,
 };
 use coxswain_crsf::{FrameReader, ParseOutcome};
 use coxswain_cyphal::{NodeId, Priority, SubjectId};
@@ -29,12 +29,11 @@ use coxswain_drivers::cyphal_actuator::{CyphalActuatorBackend, CyphalEffector, C
 use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_drivers::rc::{self, RcAdapter};
-use coxswain_hosted::{
-    ArmError, ClaimError, ConnCause, ConnChange, ConnWatch, Core, FailsafeCause, TickOutput,
-    Trigger,
-};
+use coxswain_hosted::control::{self, Control, Station};
+use coxswain_hosted::{Axes, Axis, ConnCause, Core, FailsafeCause, TickOutput, Trigger};
+use coxswain_keelson::rpc::Caller;
 use coxswain_keelson::{
-    CommandServer, ConnEvent, ConnEventCause, ConnReplyResult, Failsafe, TelemetryPublisher,
+    CommandServer, ConnEventCause, EmergencyLatch, Event, Failsafe, Presence, TelemetryPublisher,
 };
 use coxswain_manifest::{BusKind, ChecksumMode, EffectorOutput, Nmea0183Quirks, SensorEntry};
 use coxswain_n2k::{DecodeError, FastPacketAssembler, Outcome};
@@ -200,19 +199,6 @@ fn open_session(args: &Args) -> Result<zenoh::Session, String> {
         .map_err(|e| format!("zenoh: {e}"))
 }
 
-fn claim_reply(result: Result<(), ClaimError>) -> ConnReplyResult {
-    // One-to-one: the supervisor's claim verdicts all exist on the wire.
-    match result {
-        Ok(()) => ConnReplyResult::Ok,
-        Err(ClaimError::AlreadyRegistered) => ConnReplyResult::AlreadyRegistered,
-        Err(ClaimError::RegistryFull) => ConnReplyResult::RegistryFull,
-        Err(ClaimError::Unregistered) => ConnReplyResult::Unregistered,
-        Err(ClaimError::ConnHeld) => ConnReplyResult::ConnHeld,
-        Err(ClaimError::NotHolder) => ConnReplyResult::NotHolder,
-        Err(ClaimError::Permanent) => ConnReplyResult::Permanent,
-    }
-}
-
 fn failsafe_wire(f: Option<FailsafeCause>) -> Failsafe {
     match f {
         None => Failsafe::None,
@@ -229,26 +215,12 @@ fn cause_wire(c: ConnCause) -> ConnEventCause {
         ConnCause::Granted => ConnEventCause::Granted,
         ConnCause::Preempted => ConnEventCause::Preempted,
         ConnCause::Released => ConnEventCause::Released,
-        ConnCause::Unregistered => ConnEventCause::Unregistered,
+        ConnCause::HandedOver => ConnEventCause::HandedOver,
         ConnCause::HolderLost => ConnEventCause::HolderLost,
         ConnCause::Armed => ConnEventCause::Armed,
         ConnCause::Disarmed => ConnEventCause::Disarmed,
         ConnCause::Stopped => ConnEventCause::Stopped,
         ConnCause::Failsafe => ConnEventCause::Failsafe,
-    }
-}
-
-fn arm_reply(result: Result<(), ArmError>) -> ConnReplyResult {
-    // EstimatorNotReady covers both "no tick yet" and "estimator fault";
-    // the wire does not split them further.
-    match result {
-        Ok(()) => ConnReplyResult::Ok,
-        Err(ArmError::NotHolder) => ConnReplyResult::NotHolder,
-        Err(ArmError::EstimatorNotReady) => ConnReplyResult::RefusedEstimator,
-        Err(ArmError::PositionDegraded) => ConnReplyResult::RefusedPosition,
-        Err(ArmError::VoltageLow) => ConnReplyResult::RefusedVoltage,
-        Err(ArmError::PowerStale) => ConnReplyResult::RefusedPowerStale,
-        Err(ArmError::Stopped) => ConnReplyResult::RefusedStop,
     }
 }
 
@@ -811,16 +783,16 @@ fn build_cyphal_backend(
 /// Applies one parsed CRSF frame's events to the core. Kill is a stop
 /// source (D-037): its level goes to the supervisor on every channel frame,
 /// which disarms whoever holds the conn. Takeover maps to
-/// request/release_conn and Effort doubles as both the setpoint and the
-/// claimant heartbeat (D-025); the adapter only emits those when `[rc]`
+/// request/release_conn and Effort is the RC claimant's streams, which are
+/// also its heartbeat (D-025, D-041); the adapter only emits those when `[rc]`
 /// declares a claimant, so `rc_id` is `None` exactly when they cannot occur.
 fn apply_rc_events(
     core: &mut Core,
     rc_id: Option<ClaimantId>,
     now: Timestamp,
     events: &[rc::Event],
-    watch: &mut ConnWatch,
-    changes: &mut Vec<ConnChange>,
+    control: &mut Control,
+    wall: SystemTime,
 ) {
     for event in events {
         let trigger = match (*event, rc_id) {
@@ -829,7 +801,8 @@ fn apply_rc_events(
                 Some(Trigger::Stop)
             }
             (rc::Event::TakeoverEngaged, Some(id)) => {
-                let _ = core.request_conn(id, now);
+                // With the sticks in the same step, which ends any order.
+                let _ = core.request_conn(id, Axes::ALL, now);
                 Some(Trigger::Request)
             }
             (rc::Event::TakeoverReleased, Some(id)) => {
@@ -837,18 +810,20 @@ fn apply_rc_events(
                 Some(Trigger::Release)
             }
             (rc::Event::Effort(demand), Some(id)) => {
-                core.set_setpoint(id, Setpoint::DirectEffort(demand));
-                // The Effort stream doubles as the RC claimant's heartbeat,
-                // same convention as a Keelson setpoint stream.
-                let _ = core.heartbeat(id, now);
+                // The manifest connects the sticks, not an act, so they act
+                // again after a stop without being asked (D-041). Refused
+                // unless RC holds the conn and nothing is stopped.
+                if !core.connected(id) {
+                    let _ = core.connect(id, Axes::ALL, now);
+                }
+                core.sample(id, Axis::Surge, demand.surge_n, now);
+                core.sample(id, Axis::Yaw, demand.yaw_nm, now);
                 None
             }
             (_, None) => None,
         };
-        if let Some(trigger) = trigger
-            && let Some(change) = watch.after(trigger, core.conn(), core.arming())
-        {
-            changes.push(change);
+        if let Some(trigger) = trigger {
+            control.after(trigger, core, wall);
         }
     }
 }
@@ -1427,7 +1402,6 @@ fn run() -> Result<(), String> {
         core.register(*rc_id, now_ts(&boot))
             .map_err(|e| format!("rc claimant {}: {e:?}", rc_id.0))?;
     }
-    let mut conn_watch = ConnWatch::new(core.conn(), core.arming());
 
     // Two interfaces (D-035), both always opened here: telemetry carries no
     // authority; the command server is the only path from above to
@@ -1435,18 +1409,47 @@ fn run() -> Result<(), String> {
     let base_path = manifest.keelson_base_path.as_str();
     let telemetry = TelemetryPublisher::new(&session, base_path, manifest.vessel_id.as_str())
         .map_err(|e| format!("keelson telemetry: {e}"))?;
-    // From the manifest, not from `rc_link`: the id is RC's whether or not
-    // this run opened the link. AUTONOMY is not reserved, the bus is the
-    // only way it is claimed today.
-    let reserved: Vec<ClaimantId> = manifest
-        .rc
-        .and_then(|rc| rc.claimant)
-        .map(|c| ClaimantId(c.id))
-        .into_iter()
-        .collect();
-    let mut command =
-        CommandServer::new(&session, base_path, manifest.vessel_id.as_str(), &reserved)
-            .map_err(|e| format!("keelson command interface: {e}"))?;
+    let mut command = CommandServer::new(&session, base_path, manifest.vessel_id.as_str())
+        .map_err(|e| format!("keelson command interface: {e}"))?;
+    let stations: Vec<Station> = manifest
+        .stations
+        .iter()
+        .map(|s| {
+            let caller = Caller::parse(s.caller.as_str())
+                .ok_or_else(|| format!("claimant {}: bad caller", s.id))?;
+            Ok(Station {
+                id: ClaimantId(s.id),
+                caller,
+                may_reset: s.may_reset,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let callers: Vec<Caller> = stations.iter().map(|s| s.caller.clone()).collect();
+    let presence = Presence::watch(&session, base_path, &callers)
+        .map_err(|e| format!("keelson liveliness: {e}"))?;
+    let mut control = Control::new(
+        control::Setup {
+            base_path: base_path.to_string(),
+            vessel_id: manifest.vessel_id.as_str().to_string(),
+            stations,
+            // Its name, whether or not this run opened the link.
+            rc: manifest
+                .rc
+                .and_then(|rc| rc.claimant)
+                .map(|c| ClaimantId(c.id)),
+            full_helm: manifest.helm.map(|h| control::FullHelm {
+                surge_n: h.max_surge_n,
+                yaw_nm: h.max_yaw_nm,
+            }),
+            claimant_heartbeat: config.supervisor.claimant_heartbeat,
+        },
+        command.streams(),
+        presence,
+        &mut core,
+        now_ts(&boot),
+        SystemTime::now(),
+    )
+    .map_err(|e| format!("registering the manifest's claimants: {e:?}"))?;
 
     let raw_sources = raw_source_ids(manifest.sensors.as_slice());
 
@@ -1487,6 +1490,11 @@ fn run() -> Result<(), String> {
     // ports this profile now owns.
     let mut driver_error_logged = false;
 
+    let mut emergency = EmergencyLatch::new();
+    let mut emergency_published = None;
+    let mut control_published = None;
+    let mut mission_item_published = None;
+
     let mut tick: u64 = 0;
     let mut prev_tick_start: Option<Instant> = None;
     let mut tick_max = Duration::ZERO;
@@ -1519,39 +1527,20 @@ fn run() -> Result<(), String> {
         let now = now_ts(&boot);
         let wall = SystemTime::now();
 
-        // Claimant events first, so a setpoint sent before this tick steers
-        // this tick.
-        let mut conn_changes = Vec::new();
-        for (event, handle) in command.poll() {
-            let (result, trigger) = match event {
-                ConnEvent::Register(id) => (claim_reply(core.register(id, now)), None),
-                ConnEvent::RequestConn(id) => (
-                    claim_reply(core.request_conn(id, now)),
-                    Some(Trigger::Request),
-                ),
-                ConnEvent::ReleaseConn(id) => {
-                    (claim_reply(core.release_conn(id)), Some(Trigger::Release))
+        // The bus first, so an order that arrived before this tick steers it.
+        control.keep_alive(&mut core, now);
+        for event in command.poll() {
+            match event {
+                Event::Command(call) => {
+                    control.handle(call, &mut core, emergency.is_latched(), now, wall);
                 }
-                ConnEvent::Unregister(id) => {
-                    (claim_reply(core.unregister(id)), Some(Trigger::Unregister))
+                Event::Sample(sample) => control.sample(&sample, &mut core, now),
+                Event::Emergency(call) => {
+                    if let Some(engaged) = emergency.handle(call, |c| control.may_reset(c)) {
+                        core.stop_report(StopSource::External, engaged, now);
+                        control.after(Trigger::Stop, &core, wall);
+                    }
                 }
-                ConnEvent::Arm(id) => (arm_reply(core.arm(id)), Some(Trigger::Arm)),
-                ConnEvent::Disarm(id) => (arm_reply(core.disarm(id)), Some(Trigger::Disarm)),
-                ConnEvent::Setpoint(id, sp) => {
-                    core.set_setpoint(id, sp);
-                    // The setpoint stream doubles as the claimant heartbeat;
-                    // an unregistered sender's beat carries no authority.
-                    let _ = core.heartbeat(id, now);
-                    (ConnReplyResult::Ok, None)
-                }
-            };
-            if let Some(trigger) = trigger
-                && let Some(change) = conn_watch.after(trigger, core.conn(), core.arming())
-            {
-                conn_changes.push(change);
-            }
-            if let Some(handle) = handle {
-                command.reply(handle, result);
             }
         }
 
@@ -1651,8 +1640,8 @@ fn run() -> Result<(), String> {
                             *rc_id,
                             now,
                             events.as_slice(),
-                            &mut conn_watch,
-                            &mut conn_changes,
+                            &mut control,
+                            wall,
                         );
                     }
                     Some(Err(e)) if !driver_error_logged => {
@@ -1772,10 +1761,8 @@ fn run() -> Result<(), String> {
         }
 
         let out = core.tick(now);
-        if let Some(change) = conn_watch.after_tick(&out.directive) {
-            conn_changes.push(change);
-        }
-        for c in &conn_changes {
+        control.after_tick(&out, &core, now, wall);
+        for c in control.take_changes() {
             publish(
                 telemetry.publish_conn_event(
                     wall,
@@ -1787,6 +1774,30 @@ fn run() -> Result<(), String> {
                 ),
                 &mut publish_error_logged,
             );
+        }
+        for event in control.take_events() {
+            publish(
+                telemetry.publish_control_ownership_event(wall, &event),
+                &mut publish_error_logged,
+            );
+        }
+        let mission_item = control.current_mission_item().cloned();
+        if let Some(item) = &mission_item
+            && mission_item != mission_item_published
+        {
+            publish(
+                telemetry.publish_current_mission_item(wall, item),
+                &mut publish_error_logged,
+            );
+        }
+        mission_item_published = mission_item;
+        let control_state = control.state(&core, now);
+        if control_published.as_ref() != Some(&control_state) {
+            publish(
+                telemetry.publish_control_ownership(wall, &control_state),
+                &mut publish_error_logged,
+            );
+            control_published = Some(control_state);
         }
         if let Some(sim) = sim.as_mut() {
             // Effectors present -> the plant is driven by what the
@@ -1841,6 +1852,18 @@ fn run() -> Result<(), String> {
             }
         }
 
+        // After every output above, so a stopper's confirmation means they
+        // were written.
+        emergency.answer_stops();
+        let stop_state = emergency.state();
+        if emergency_published.as_ref() != Some(&stop_state) {
+            publish(
+                telemetry.publish_emergency_stop(wall, &stop_state),
+                &mut publish_error_logged,
+            );
+            emergency_published = Some(stop_state);
+        }
+
         if let Some(state) = &out.state {
             publish(
                 telemetry.publish_state(
@@ -1887,6 +1910,20 @@ fn run() -> Result<(), String> {
                         std_sources: &std_sources,
                     },
                 ),
+                &mut publish_error_logged,
+            );
+            publish(
+                telemetry.publish_emergency_stop(wall, &emergency.state()),
+                &mut publish_error_logged,
+            );
+            if let Some(item) = &mission_item_published {
+                publish(
+                    telemetry.publish_current_mission_item(wall, item),
+                    &mut publish_error_logged,
+                );
+            }
+            publish(
+                telemetry.publish_control_ownership(wall, &control.state(&core, now)),
                 &mut publish_error_logged,
             );
             publish(

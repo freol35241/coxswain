@@ -12,8 +12,12 @@ use coxswain_contract::{
     GuidanceReference, HealthLevel, Measurement, MeasurementKind, Pose, SensorId, Timestamp,
     VesselState,
 };
+use coxswain_keelson::proto::keelson::{
+    ControlOwnershipEvent, ControlOwnershipState, CurrentMissionItem,
+};
 use coxswain_keelson::{
-    ConnEventCause, Failsafe, IoHealth, IoSource, SupervisorHealth, TelemetryPublisher,
+    ConnEventCause, EmergencyLatch, Failsafe, IoHealth, IoSource, SupervisorHealth,
+    TelemetryPublisher,
 };
 use coxswain_n2k::{
     CogSogRapidUpdate, DirectionReference, Message, PositionRapidUpdate, RateOfTurn, VesselHeading,
@@ -208,6 +212,20 @@ fn publish_everything(t: &TelemetryPublisher) {
         Failsafe::None,
     )
     .unwrap();
+    t.publish_emergency_stop(now, &EmergencyLatch::new().state())
+        .unwrap();
+    t.publish_current_mission_item(now, &CurrentMissionItem::default())
+        .unwrap();
+    t.publish_control_ownership(
+        now,
+        &ControlOwnershipState {
+            group: "motion".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    t.publish_control_ownership_event(now, &ControlOwnershipEvent::default())
+        .unwrap();
     t.publish_manifest_info(now, [0; 32], 1, true, IoSource::Buses)
         .unwrap();
 }
