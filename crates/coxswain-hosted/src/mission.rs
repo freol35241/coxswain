@@ -10,6 +10,10 @@ use coxswain_keelson::proto::keelson::{
 /// One fewer than a path holds: a route starts where the vessel is.
 pub const MAX_WAYPOINTS: usize = 15;
 
+/// The least speed a path is followed at. Slower, a route or a target sits
+/// near still while reported under way. A choice, not a physical limit.
+pub const MIN_PATH_SPEED_MPS: f64 = 0.1;
+
 /// Why a mission is not a route.
 #[derive(Debug, PartialEq)]
 pub enum MissionError {
@@ -55,8 +59,8 @@ impl Route {
                     waypoints.push((i as u32, position));
                 }
                 Some(Step::ChangeSpeed(s)) => {
-                    if !(s.speed_mps.is_finite() && s.speed_mps > 0.0) {
-                        return invalid("a speed is above zero");
+                    if !(s.speed_mps.is_finite() && s.speed_mps >= MIN_PATH_SPEED_MPS) {
+                        return invalid("a speed is at least 0.1 m/s");
                     }
                     if !waypoints.is_empty() || speed_mps.is_some() {
                         return unsupported("changing speed on the way");
@@ -261,6 +265,7 @@ mod tests {
             vec![],
             vec![speed(1.0)],
             vec![speed(0.0), waypoint(1.0, 1.0)],
+            vec![speed(0.05), waypoint(1.0, 1.0)],
             vec![speed(f64::NAN), waypoint(1.0, 1.0)],
             vec![waypoint(91.0, 0.0)],
             vec![waypoint(0.0, f64::NAN)],

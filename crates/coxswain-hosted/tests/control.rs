@@ -1245,11 +1245,41 @@ fn a_route_needs_a_speed() {
     assert_eq!(path_of(&rig), Some((2, 1.5)));
 }
 
-/// A speed of zero is no speed for anything that goes somewhere: a route
-/// does not start on it, a target is approached at guidance's own speed,
-/// and a route in force is not slowed to it.
+/// Nor while a failsafe holds her, or a stop: the route would set off when
+/// it cleared, from where she was when it was started.
 #[test]
-fn zero_is_no_speed_to_go_anywhere() {
+fn a_route_does_not_start_under_a_failsafe() {
+    let mut rig = Rig::new();
+    let a = rig.client("roc/a");
+    rig.give(&a);
+    rig.locate();
+    rig.call(|| a.arm(true)).unwrap();
+    let m = &mission(&[speed(1.0), at(50.0, 0.0)]);
+    rig.call(|| a.upload_mission(m)).unwrap();
+
+    // No position for a minute.
+    let mut out = rig.tick(100);
+    for ms in (1_000..=60_000).step_by(1_000) {
+        out = rig.tick(ms);
+    }
+    assert_eq!(out.directive.arming, coxswain_contract::ArmingState::Armed);
+    assert!(out.directive.failsafe.is_some());
+    let refused = rig.call(|| a.start_mission(0));
+    assert!(format!("{refused:?}").contains("failsafe"), "{refused:?}");
+    assert_eq!(code(refused), Code::InvalidState);
+    assert_eq!(rig.core.standing_order(), None);
+
+    rig.core.stop_report(StopSource::Rc, true, ts(60_000));
+    let refused = rig.call(|| a.start_mission(0));
+    assert!(format!("{refused:?}").contains("stopped"), "{refused:?}");
+}
+
+/// A path is followed at 0.1 m/s or more. A route does not start slower, a
+/// target asked for at zero is approached at guidance's own speed, and a
+/// path in force is not slowed below it: neither to stand near still while
+/// under way, nor to be turned into a hold she runs to faster.
+#[test]
+fn a_path_needs_a_speed_it_moves_at() {
     let mut rig = Rig::new();
     let a = rig.client("roc/a");
     rig.give(&a);
@@ -1262,6 +1292,8 @@ fn zero_is_no_speed_to_go_anywhere() {
     rig.call(|| a.set_heading(10.0)).unwrap();
     assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
     rig.call(|| a.set_cruise_speed(0.0)).unwrap();
+    assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
+    rig.call(|| a.set_cruise_speed(0.05)).unwrap();
     assert_eq!(code(rig.call(|| a.start_mission(0))), Code::InvalidState);
 
     let p = LocalFrame::new(home()).to_geo(40.0, 0.0);
@@ -1277,21 +1309,32 @@ fn zero_is_no_speed_to_go_anywhere() {
         .call(|| a.call("vehicle_navigation/v1", "set_navigation_target", t))
         .unwrap();
     assert_eq!(rig.core.standing_order(), hold);
+    let t = &target(Some(0.05));
+    let slow = rig.call(|| {
+        a.call::<nav::NavigationTargetResponse>("vehicle_navigation/v1", "set_navigation_target", t)
+    });
+    assert_eq!(code(slow), Code::InvalidArgument);
     let t = &target(Some(1.0));
     let _: nav::NavigationTargetResponse = rig
         .call(|| a.call("vehicle_navigation/v1", "set_navigation_target", t))
         .unwrap();
-    assert!(path_of(&rig).is_some());
-    rig.call(|| a.set_cruise_speed(0.0)).unwrap();
-    assert_eq!(rig.core.standing_order(), hold);
-
-    rig.call(|| a.set_cruise_speed(1.0)).unwrap();
-    rig.call(|| a.start_mission(0)).unwrap();
-    assert_eq!(
-        code(rig.call(|| a.set_cruise_speed(0.0))),
-        Code::InvalidArgument
-    );
     assert_eq!(path_of(&rig), Some((2, 1.0)));
+    for slow in [0.0, 0.05] {
+        assert_eq!(
+            code(rig.call(|| a.set_cruise_speed(slow))),
+            Code::InvalidArgument
+        );
+        assert_eq!(path_of(&rig), Some((2, 1.0)));
+    }
+
+    rig.call(|| a.start_mission(0)).unwrap();
+    for slow in [0.0, 0.05] {
+        assert_eq!(
+            code(rig.call(|| a.set_cruise_speed(slow))),
+            Code::InvalidArgument
+        );
+        assert_eq!(path_of(&rig), Some((2, 1.0)));
+    }
 }
 
 #[test]

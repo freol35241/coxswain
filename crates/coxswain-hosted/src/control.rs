@@ -38,10 +38,10 @@ use coxswain_keelson::{
     wall_to_proto,
 };
 
-use crate::mission::{MAX_WAYPOINTS, MissionError, Route, Run};
+use crate::mission::{MAX_WAYPOINTS, MIN_PATH_SPEED_MPS, MissionError, Route, Run};
 use crate::{
-    ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, HelmError, Input,
-    TickOutput, Trigger,
+    ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, FailsafeCause,
+    HelmError, Input, TickOutput, Trigger,
 };
 
 /// How long a request may wait for the owner's consent.
@@ -124,6 +124,8 @@ pub struct Control {
     current_item: Option<CurrentMissionItem>,
     /// Where the vessel is.
     here: Option<GeoPoint>,
+    /// The failsafe in force at the last tick, which overrides any order.
+    failsafe: Option<FailsafeCause>,
     /// Calls that had their effect. One that was refused had none, and is
     /// judged again when repeated: its token may have arrived since.
     granted: VecDeque<(&'static str, String, ClaimantId)>,
@@ -164,6 +166,7 @@ impl Control {
             run: None,
             current_item: None,
             here: None,
+            failsafe: None,
             granted: VecDeque::new(),
             changes: Vec::new(),
             events: Vec::new(),
@@ -259,6 +262,7 @@ impl Control {
         if let Some(state) = &out.state {
             self.here = Some(state.pose.position);
         }
+        self.failsafe = out.directive.failsafe;
         self.current_item = match (self.running(core), out.leg) {
             (Some(run), Some(leg)) => Some(run.item(leg)),
             _ => None,
@@ -752,18 +756,17 @@ impl Control {
                 heading_rad,
                 speed_mps: new,
             }),
-            Some(Setpoint::FollowPath { path, .. }) if new > 0.0 => Some(Setpoint::FollowPath {
-                path,
-                speed_mps: new,
-            }),
-            // A route is not slowed to a halt: it would stand still and be
-            // reported running. A target's path becomes a hold at it.
-            Some(Setpoint::FollowPath { .. }) if self.running(core).is_some() => {
-                return refuse(Code::InvalidArgument, "a route needs a speed above zero");
+            Some(Setpoint::FollowPath { path, .. }) if new >= MIN_PATH_SPEED_MPS => {
+                Some(Setpoint::FollowPath {
+                    path,
+                    speed_mps: new,
+                })
             }
-            Some(Setpoint::FollowPath { path, .. }) => {
-                let target = *path.as_slice().last().expect("a path has points");
-                Some(self.to_target(target, None)?)
+            // Slower, a route or a target sits near still while reported
+            // under way. Turned into a hold at the target instead, zero would
+            // send her there at guidance's own speed, faster than before.
+            Some(Setpoint::FollowPath { .. }) => {
+                return refuse(Code::InvalidArgument, "a path needs at least 0.1 m/s");
             }
             Some(Setpoint::StationKeep { position }) => Some(self.to_target(position, Some(new))?),
             _ => None,
@@ -824,6 +827,9 @@ impl Control {
         let Some(speed_mps) = speed.filter(|s| *s > 0.0) else {
             return Ok(Setpoint::StationKeep { position });
         };
+        if speed_mps < MIN_PATH_SPEED_MPS {
+            return refuse(Code::InvalidArgument, "a path needs at least 0.1 m/s");
+        }
         // A path of one point is a station-keep: its speed would be ignored.
         Ok(Setpoint::FollowPath {
             path: BoundedList::from_slice(&[self.here()?, position]).expect("two points fit"),
@@ -867,18 +873,29 @@ impl Control {
         let Some(route) = &self.route else {
             return refuse(Code::InvalidState, "no route");
         };
-        // Started on a disarmed vessel, a route would set off on arming, from
-        // wherever she was when it was started.
+        if core.stopped() {
+            return Err(helm_refusal(HelmError::Stopped));
+        }
+        // Started while it could not take effect, a route would set off later,
+        // from wherever she was when it was started: on arming, or when a
+        // failsafe clears.
         if core.arming() != ArmingState::Armed {
             return refuse(Code::InvalidState, "arm first");
+        }
+        if let Some(cause) = self.failsafe {
+            return refuse(Code::InvalidState, format!("failsafe in force: {cause:?}"));
         }
         let Some(run) = route.start(seq, self.here()?) else {
             return refuse(Code::InvalidArgument, "no waypoint from there on");
         };
-        let Some(speed_mps) = route.speed_mps().or_else(|| self.speed_in_force(core)) else {
+        let Some(speed_mps) = route
+            .speed_mps()
+            .or_else(|| self.speed_in_force(core))
+            .filter(|s| *s >= MIN_PATH_SPEED_MPS)
+        else {
             return refuse(
                 Code::InvalidState,
-                "no speed: in the route or set_cruise_speed",
+                "no speed of 0.1 m/s or more: in the route or set_cruise_speed",
             );
         };
         let sp = Setpoint::FollowPath {
@@ -898,7 +915,7 @@ impl Control {
     }
 
     /// The speed a new heading or route keeps: the cruise speed, or that of
-    /// the order in force. None at rest, so a route never starts on zero.
+    /// the order in force. None at rest.
     fn speed_in_force(&self, core: &Core) -> Option<f64> {
         match core.standing_order() {
             Some(

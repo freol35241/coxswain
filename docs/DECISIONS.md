@@ -1167,17 +1167,21 @@ RC belongs with RC arming (TASKS).
 - `vehicle_navigation/v1`: position target, cruise speed over ground, heading
   order. The speed is part of an order and ends when one would; a heading
   without one is held at rest. A target at zero speed, or without one, is
-  approached at guidance's own speed and held. A course over ground, a speed through water, a turn rate or radius
+  approached at guidance's own speed and held. A path, to a target or along
+  a route, is followed at 0.1 m/s or more, and one in force is not slowed
+  below that: it would stand near still while under way, and turned into a
+  hold it would run to the target faster. A course over ground, a speed through water, a turn rate or radius
   and a forced turn direction are `UNSUPPORTED`.
 - `vehicle_mission/v1`, as `FollowPath`. Uploading stores a route, and
   `set_current_waypoint` starts it, or resumes it, at that item, on an armed
-  vessel only. It never starts by itself, arming included: started disarmed,
-  it would set off on arming from wherever she was when it was started. Up to 15 waypoints, after at most one speed: the first leg
+  vessel with no failsafe in force only. It never starts by itself, arming
+  included: started when it cannot take effect, it would set off later, on
+  arming or when the failsafe clears, from wherever she was when it was
+  started. Up to 15 waypoints, after at most one speed: the first leg
   starts where the vessel is. Any other step, hold time, radius or altitude is
   refused by name. A stored route survives a change of owner, not a restart,
   and uploading leaves a running one alone. `current_mission_item` is
-  published while one runs. A route needs a speed above zero: zero does
-  not start one, and a running one is not slowed to it.
+  published while one runs.
 
   Rejected: starting on `set_mode("AUTO")`, as ArduPilot does, since Coxswain
   has no modes; and on upload, since an armed vessel would drive off.
