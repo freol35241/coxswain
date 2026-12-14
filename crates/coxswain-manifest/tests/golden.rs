@@ -371,6 +371,25 @@ fn fossen_optional_fields_default_to_zero() {
     assert_eq!(p.n_ur, -82.7);
 }
 
+// D-042: well formed is not enough; the model must accept them.
+#[test]
+fn rejects_fossen_params_the_model_rejects() {
+    for (from, to, why) in [
+        ("n_r       = -19.5", "n_r       = 19.5", "NotDamping"),
+        (
+            "mass_kg   = 210.0",
+            "mass_kg   = -300.0",
+            "NonPositiveInertia",
+        ),
+    ] {
+        let src = patched(from, to);
+        match expect_invalid(&src) {
+            ValidateError::ParamsRejected(got) => assert_eq!(got, why),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 // Rule 6: constant_velocity takes no params table.
 #[test]
 fn rejects_constant_velocity_with_params() {

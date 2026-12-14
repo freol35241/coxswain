@@ -1228,7 +1228,7 @@ moment:
   once in `new`.
 - **C(nu)** comes from the full momenta p = M nu, as MSS's `m2c` does for
   3-DOF, on the symmetrized M. It stays skew-symmetric, so workless.
-- **D(u) = D_0 + |u| D_1.** D_0 is today's diagonal, the damping at rest that
+- **D(u) = D_0 + max(u, 0) D_1** (astern settled below). D_0 is today's diagonal, the damping at rest that
   station keeping and drift run on. D_1 is a speed-proportional sway-yaw
   block (Y_uv, Y_ur, N_uv, N_ur), the hull's lift. Since C already carries the
   Munk moment, D_1 is the total derivatives less their Coriolis part, so
@@ -1273,6 +1273,26 @@ Settled on acceptance:
 - **Passivity** holds for D_0 alone; the model's test says so. A
   non-symmetric D_1 feeding energy in is how a hull loses its straight-line
   stability.
+
+Amended after review:
+
+- **The sway-yaw added mass is symmetric**: the model couples by
+  m x_g - (Y_rdot + N_vdot) / 2. An ideal fluid makes Y_rdot and N_vdot
+  equal; Clarke's regression does not, and its difference is scatter. With
+  M non-symmetric, C and D_0 did not keep the energy from rising (by 9 %
+  on the example with little damping), so passivity was a margin, not a
+  property. The example's stability crossing is unchanged.
+- **Valid parameters are the model's to say.** `Fossen3Dof::new` also
+  rejects damping that does not damp (D_0's diagonal not negative, Y_uv
+  positive, anything not finite), and the manifest compiler asks it, so
+  guidance never derives gains from parameters the estimator would refuse.
+- **The heading loop is stable but slower than designed.** Guidance's
+  design takes sway as following instantly for the inertia and as settled
+  for the damping; on the example sway is about as fast as the loop. The
+  linear loop decays at 0.12 to 0.23 /s ahead against the 0.5 designed,
+  0.06 at 1 m/s astern, and on a hull without these terms 0.02 at 5 m/s.
+  A guidance test pins those floors. Tuning on the whole sway-yaw block
+  waits for identification.
 
 ## Open questions (not yet decided)
 

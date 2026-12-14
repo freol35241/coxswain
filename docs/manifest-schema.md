@@ -286,6 +286,9 @@ heading = ["mag_main", "gyro_retrofit"]   # both fused, weighted by declared std
 # The example hull is invented: L 3.0 m, B 1.2 m, T 0.15 m. Sway-yaw added
 # mass and lift from Clarke et al. (1983) less their Coriolis part, damping
 # at rest from cross-flow drag at 0.2 m/s and 0.1 rad/s, Cd 1 (D-042).
+# izz_kg_m2 is about the origin, midship, not the centre of gravity; with
+# x_g_m off zero it includes mass_kg * x_g_m^2. The model couples sway and
+# yaw by the mean of y_rdot and n_vdot.
 mass_kg   = 210.0
 izz_kg_m2 = 118.1
 x_udot    = -18.0     # added mass
@@ -457,7 +460,10 @@ max_yaw_nm         = 60.0
 - `estimator.*` references only `inner_loop` sensors of the fitting role, with no
   sensor listed twice in a set (the sets are unordered, D-032)
 - `role = "ais"` implies `license = "enrichment"` (D-014)
-- `estimator.params` matches the shape selected by `estimator.model`
+- `estimator.params` matches the shape selected by `estimator.model`, and
+  the model accepts them: for `fossen_3dof`, positive definite inertia, a
+  negative diagonal of damping at rest, `y_uv` at most zero, every value
+  finite (D-042)
 - Geofence polygon is a closed, simple, non-degenerate ring
 - No duplicate physical port claims
 - Cyphal node IDs unique per bus, sensors, actuator nodes, the conn node's own

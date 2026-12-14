@@ -163,6 +163,9 @@ pub enum ValidateError {
         model: &'static str,
         detail: String,
     },
+    /// Well formed, but the model refuses them: inertia that is not
+    /// positive, or damping that does not damp (D-042).
+    ParamsRejected(String),
     GeofenceTooFewVertices {
         got: usize,
     },
@@ -435,6 +438,9 @@ impl std::fmt::Display for ValidateError {
                 )
             }
             Self::UnknownModel(m) => write!(f, "unknown estimator.model {m:?}"),
+            Self::ParamsRejected(why) => {
+                write!(f, "estimator.params rejected by the model: {why}")
+            }
             Self::ParamsShape { model, detail } => {
                 write!(
                     f,
@@ -1376,7 +1382,7 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
             let optional = |key: &'static str| -> Result<f64, ValidateError> {
                 table.get(key).map_or(Ok(0.0), |value| number(key, value))
             };
-            Ok(ModelParams::Fossen3Dof(Fossen3DofParams {
+            let params = Fossen3DofParams {
                 mass_kg: get("mass_kg")?,
                 izz_kg_m2: get("izz_kg_m2")?,
                 x_udot: get("x_udot")?,
@@ -1392,7 +1398,10 @@ fn model_params(est: &EstimatorToml) -> Result<ModelParams, ValidateError> {
                 y_ur: optional("y_ur")?,
                 n_uv: optional("n_uv")?,
                 n_ur: optional("n_ur")?,
-            }))
+            };
+            coxswain_model::Fossen3Dof::new(&params)
+                .map_err(|e| ValidateError::ParamsRejected(format!("{e:?}")))?;
+            Ok(ModelParams::Fossen3Dof(params))
         }
         // Accepted although the schema doc names only fossen_3dof: the
         // contract carries the variant, and the doc gains it in a later

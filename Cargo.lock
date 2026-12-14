@@ -447,6 +447,7 @@ dependencies = [
  "coxswain-contract",
  "coxswain-cyphal",
  "coxswain-manifest",
+ "coxswain-model",
  "crc",
  "ed25519-dalek",
  "postcard",

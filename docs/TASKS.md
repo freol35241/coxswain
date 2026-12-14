@@ -252,6 +252,10 @@ this before freezing far-end firmware.
       the hull lacks at each speed.
 - [ ] Station keeping on a hull that can go astern backs up to a hold point
       it overshot, instead of looping round to it (diary 2026-12-12).
+- [ ] Heading gains on the whole sway-yaw block, once a vessel is
+      identified: the loop decays at a quarter to half the 0.5 /s designed,
+      slower astern, and on a hull without D-042's terms the damping gain
+      saturates the yaw demand at speed (D-042, amended).
 - [ ] `coxswain-manifest` subcommand deriving a SIL manifest from a vessel
       manifest, if hand-kept variants turn out to drift (D-034).
 - [x] Stops as a supervisor input (D-037): the RC kill disarms whoever holds

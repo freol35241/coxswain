@@ -72,6 +72,8 @@ impl Default for SensorConfig {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fossen3DofParams {
     pub mass_kg: f64,
+    /// About the origin, midship: with `x_g_m` off zero, it includes
+    /// `mass_kg * x_g_m^2`.
     pub izz_kg_m2: f64,
     pub x_udot: f64,
     pub y_vdot: f64,
@@ -82,7 +84,8 @@ pub struct Fossen3DofParams {
     pub n_r: f64,
     /// Centre of gravity ahead of the origin, metres.
     pub x_g_m: f64,
-    /// Sway-yaw added mass.
+    /// Sway-yaw added mass. The model couples by their mean: an ideal fluid
+    /// makes them equal (D-042).
     pub y_rdot: f64,
     pub n_vdot: f64,
     /// Sway-yaw damping per m/s of surge ahead: the hull's lift, less the

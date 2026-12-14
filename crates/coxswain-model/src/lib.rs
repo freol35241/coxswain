@@ -9,10 +9,13 @@
 //!
 //! The terms, SNAME convention, body origin midship (D-042):
 //! - M is rigid-body plus added mass, with the sway-yaw block coupled through
-//!   m x_g - Y_rdot and m x_g - N_vdot. Surge is uncoupled.
-//! - C(nu) comes from the full momenta p = M nu of the symmetrized M, as
-//!   Fossen's MSS `m2c` does in 3-DOF. It carries the Munk moment and is
-//!   skew-symmetric, so workless.
+//!   m x_g less the mean of Y_rdot and N_vdot. An ideal fluid makes the two
+//!   equal; a regression such as Clarke's does not, and the difference is
+//!   its scatter. Symmetric, M makes the kinetic energy 1/2 nu^T M nu, which
+//!   C and D_0 can only keep or lower. Surge is uncoupled.
+//! - C(nu) comes from the full momenta p = M nu, as Fossen's MSS `m2c` does
+//!   in 3-DOF. It carries the Munk moment and is skew-symmetric, so
+//!   workless.
 //! - D(u) = D_0 + max(u, 0) D_1. D_0 is diagonal, the damping at rest. D_1 is
 //!   the sway-yaw lift that grows with speed ahead; astern it is left out
 //!   (D-042). D_1 need not be symmetric, so D can feed energy in: that is
@@ -34,12 +37,15 @@ pub enum ModelError {
     /// M is not positive definite: a non-positive diagonal, or a sway-yaw
     /// coupling at least as large as the inertias it couples.
     NonPositiveInertia,
+    /// A coefficient that must damp does not, or one is not finite: D_0's
+    /// diagonal must be negative and Y_uv at most zero. Guidance divides by
+    /// the sway damping these make up.
+    NotDamping,
 }
 
 pub struct Fossen3Dof {
+    m: Matrix3<f64>,
     m_inv: Matrix3<f64>,
-    /// Symmetrized M, whose momenta give C(nu).
-    m_sym: Matrix3<f64>,
     d0: Matrix3<f64>,
     d1: Matrix3<f64>,
 }
@@ -50,27 +56,29 @@ impl Fossen3Dof {
         let m_u = p.mass_kg - p.x_udot;
         let m_v = p.mass_kg - p.y_vdot;
         let m_r = p.izz_kg_m2 - p.n_rdot;
-        let m_vr = p.mass_kg * p.x_g_m - p.y_rdot;
-        let m_rv = p.mass_kg * p.x_g_m - p.n_vdot;
-        let m_sv = 0.5 * (m_vr + m_rv);
-        let det_vr = m_v * m_r - m_vr * m_rv;
-        // The negated comparison also rejects NaN parameters. Positive
-        // definiteness of the symmetric part makes the kinetic energy a norm;
-        // det_vr > 0 makes M invertible.
-        if !(m_u > 0.0 && m_v > 0.0 && m_r > 0.0 && m_v * m_r - m_sv * m_sv > 0.0 && det_vr > 0.0) {
+        let m_c = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
+        let det_vr = m_v * m_r - m_c * m_c;
+        // The negated comparisons also reject NaN parameters.
+        if !(m_u > 0.0 && m_v > 0.0 && det_vr > 0.0) {
             return Err(ModelError::NonPositiveInertia);
+        }
+        let lift = [p.y_ur, p.n_uv, p.n_ur];
+        if !(p.x_u < 0.0 && p.y_v < 0.0 && p.n_r < 0.0 && p.y_uv <= 0.0)
+            || !lift.iter().all(|c| c.is_finite())
+        {
+            return Err(ModelError::NotDamping);
         }
         #[rustfmt::skip]
         let m_inv = Matrix3::new(
-            1.0 / m_u, 0.0,             0.0,
-            0.0,       m_r / det_vr,    -m_vr / det_vr,
-            0.0,       -m_rv / det_vr,  m_v / det_vr,
+            1.0 / m_u, 0.0,            0.0,
+            0.0,       m_r / det_vr,   -m_c / det_vr,
+            0.0,       -m_c / det_vr,  m_v / det_vr,
         );
         #[rustfmt::skip]
-        let m_sym = Matrix3::new(
-            m_u, 0.0,  0.0,
-            0.0, m_v,  m_sv,
-            0.0, m_sv, m_r,
+        let m = Matrix3::new(
+            m_u, 0.0, 0.0,
+            0.0, m_v, m_c,
+            0.0, m_c, m_r,
         );
         #[rustfmt::skip]
         let d1 = Matrix3::new(
@@ -79,8 +87,8 @@ impl Fossen3Dof {
             0.0, -p.n_uv, -p.n_ur,
         );
         Ok(Self {
+            m,
             m_inv,
-            m_sym,
             d0: Matrix3::from_diagonal(&Vector3::new(-p.x_u, -p.y_v, -p.n_r)),
             d1,
         })
@@ -101,7 +109,7 @@ impl Fossen3Dof {
     /// it takes the one-sided derivative from astern, where D_1 is off.
     pub fn jacobian_nu(&self, nu: Vector3<f64>) -> Matrix3<f64> {
         let (u, v, r) = (nu[0], nu[1], nu[2]);
-        let s = &self.m_sym;
+        let s = &self.m;
         let p = s * nu;
         // C(nu) nu = [-p_v r, p_u r, p_v u - p_u v] with p = S nu.
         let row = |i: usize| RowVector3::new(s[(i, 0)], s[(i, 1)], s[(i, 2)]);
@@ -157,10 +165,10 @@ impl Fossen3Dof {
         (eta_next, nu_next)
     }
 
-    /// C(nu) from the momenta of the symmetrized M. Skew-symmetric by
-    /// construction, so the Coriolis term is workless; the tests assert it.
+    /// C(nu) from the momenta of M. Skew-symmetric by construction, so the
+    /// Coriolis term is workless; the tests assert it.
     fn coriolis(&self, nu: Vector3<f64>) -> Matrix3<f64> {
-        let p = self.m_sym * nu;
+        let p = self.m * nu;
         #[rustfmt::skip]
         let c = Matrix3::new(
             0.0,  0.0,   -p[1],
@@ -229,7 +237,7 @@ mod tests {
     }
 
     fn kinetic(m: &Fossen3Dof, nu: Vector3<f64>) -> f64 {
-        0.5 * nu.dot(&(m.m_sym * nu))
+        0.5 * nu.dot(&(m.m * nu))
     }
 
     fn tau(surge: f64, sway: f64, yaw: f64) -> ForceDemand {
@@ -328,28 +336,51 @@ mod tests {
         }
     }
 
-    /// Holds for D_0 alone. The lift block D_1 need not be dissipative: a
-    /// hull that loses its straight-line stability gains energy from its
-    /// own motion, which `example_hull_turns_unstable_with_speed` shows.
+    /// Holds for D_0 alone, by construction: M is symmetric, C is workless
+    /// and D_0 damps. Shown on the example with its damping a thousandth of
+    /// itself, where a non-symmetric M fed energy in. The lift block D_1
+    /// need not be dissipative: a hull that loses its straight-line stability
+    /// gains energy from its own motion, which
+    /// `example_hull_turns_unstable_with_speed` shows.
     #[test]
     fn passivity_energy_decreases_unforced() {
-        let p = Fossen3DofParams {
-            y_uv: 0.0,
-            y_ur: 0.0,
-            n_uv: 0.0,
-            n_ur: 0.0,
-            ..example()
+        let e = example();
+        let lightly = Fossen3DofParams {
+            x_u: e.x_u * 1e-3,
+            y_v: e.y_v * 1e-3,
+            n_r: e.n_r * 1e-3,
+            ..e
         };
-        let m = Fossen3Dof::new(&p).unwrap();
-        let t = tau(0.0, 0.0, 0.0);
-        let mut eta = zero();
-        let mut nu = Vector3::new(1.0, 0.5, 0.3);
-        let mut energy = kinetic(&m, nu);
-        for _ in 0..1000 {
-            (eta, nu) = m.step(eta, nu, &t, 0.01);
-            let next = kinetic(&m, nu);
-            assert!(next < energy, "energy rose: {next} >= {energy}");
-            energy = next;
+        // Coupled the other way round too, which a non-symmetric M allowed.
+        let opposed = Fossen3DofParams {
+            y_rdot: -150.0,
+            n_vdot: 150.0,
+            ..e
+        };
+        for p in [e, lightly, opposed] {
+            let p = Fossen3DofParams {
+                y_uv: 0.0,
+                y_ur: 0.0,
+                n_uv: 0.0,
+                n_ur: 0.0,
+                ..p
+            };
+            let m = Fossen3Dof::new(&p).unwrap();
+            let t = tau(0.0, 0.0, 0.0);
+            for nu0 in [
+                Vector3::new(1.0, 0.5, 0.3),
+                Vector3::new(-0.5, 1.0, -0.8),
+                Vector3::new(2.0, -0.3, 0.6),
+            ] {
+                let (mut eta, mut nu) = (zero(), nu0);
+                let mut energy = kinetic(&m, nu);
+                for _ in 0..6000 {
+                    (eta, nu) = m.step(eta, nu, &t, 0.01);
+                    let next = kinetic(&m, nu);
+                    assert!(next <= energy, "energy rose: {next} > {energy}, {p:?}");
+                    energy = next;
+                }
+            }
         }
     }
 
@@ -483,6 +514,26 @@ mod tests {
         // moment are left; the Munk moment wins sooner.
         let e = straight_run_eigen_max(&m, -1.0);
         assert!(e > 0.0, "astern at 1 m/s: {e}");
+    }
+
+    #[test]
+    fn coefficients_that_do_not_damp_rejected() {
+        let e = example();
+        for p in [
+            Fossen3DofParams { x_u: 0.0, ..e },
+            Fossen3DofParams { y_v: 5.0, ..e },
+            Fossen3DofParams { n_r: f64::NAN, ..e },
+            Fossen3DofParams { y_uv: 10.0, ..e },
+            Fossen3DofParams {
+                n_ur: f64::INFINITY,
+                ..e
+            },
+        ] {
+            assert!(
+                matches!(Fossen3Dof::new(&p), Err(ModelError::NotDamping)),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]

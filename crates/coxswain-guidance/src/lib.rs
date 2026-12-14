@@ -47,8 +47,8 @@ const REFERENCE_GAP_S: f64 = 1.0;
 /// Surge speed-error time constant when Fossen coefficients are available.
 const TAU_U_S: f64 = 2.0;
 
-/// Fallback heading gains under ConstantVelocity: the same numbers the
-/// Fossen branch derives from the example-scale inertia
+/// Fallback heading gains under ConstantVelocity: what the Fossen branch
+/// derived for the example vessel before D-042, yaw inertia
 /// Izz - N_rdot = 175 kg m^2 (kp = 175 * 0.5^2, kd = 2 * 1 * 0.5 * 175).
 const FALLBACK_KP_PSI: f64 = 43.75;
 const FALLBACK_KD_PSI: f64 = 175.0;
@@ -198,16 +198,22 @@ impl Guidance {
                 // Yaw loop N = kp e - kd r on I r_dot = N - d(u) r, with I
                 // the yaw inertia once sway follows (the Schur complement
                 // of M's sway-yaw block) and d(u) the hull's own yaw
-                // damping at that speed (`SwayYaw`): wn = sqrt(kp / I)
-                // gives kp = I wn^2, and 2 zeta wn I = kd + d(u) gives the
-                // damping to supply. Where the Munk moment wins, d(u) is
-                // negative and the controller makes up for it, from the
-                // gyro: feeding the sway estimate forward held no better
-                // than 2.5 degrees, as it carries heading-estimate error
-                // (diary 2026-12-12).
+                // damping at that speed once sway has settled (`SwayYaw`):
+                // wn = sqrt(kp / I) gives kp = I wn^2, and
+                // 2 zeta wn I = kd + d(u) gives the damping to supply.
+                // Where the Munk moment wins, d(u) is negative and the
+                // controller makes up for it, from the gyro: feeding the
+                // sway estimate forward held no better than 2.5 degrees, as
+                // it carries heading-estimate error (diary 2026-12-12).
+                //
+                // The two limits do not hold together: sway is not much
+                // faster than wn. The loop is stable at every speed but
+                // slower than designed, most astern; the closed-loop test
+                // pins what it achieves. Tuning on the whole sway-yaw
+                // block waits for identification.
                 let m_v = p.mass_kg - p.y_vdot;
-                let coupling = (p.mass_kg * p.x_g_m - p.y_rdot) * (p.mass_kg * p.x_g_m - p.n_vdot);
-                let i_r = p.izz_kg_m2 - p.n_rdot - coupling / m_v;
+                let m_c = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
+                let i_r = p.izz_kg_m2 - p.n_rdot - m_c * m_c / m_v;
                 let kp_psi = i_r * WN_PSI_RADPS * WN_PSI_RADPS;
                 let kd_psi = 2.0 * ZETA_PSI * WN_PSI_RADPS * i_r;
                 // Surge loop with ff = -X_u u_ref cancelling steady damping:
@@ -347,11 +353,12 @@ impl Guidance {
     }
 
     /// The yaw damping to supply at surge u: the design damping less what
-    /// the hull has of its own, never negative (see `new`).
+    /// the hull has of its own, never negative (see `new`). Without a surge
+    /// estimate, the design damping.
     fn kd_psi_at(&self, u: f64) -> f64 {
         match &self.gains.sway_yaw {
-            Some(hull) => (self.gains.kd_psi - hull.yaw_damping(u)).max(0.0),
-            None => self.gains.kd_psi,
+            Some(hull) if u.is_finite() => (self.gains.kd_psi - hull.yaw_damping(u)).max(0.0),
+            _ => self.gains.kd_psi,
         }
     }
 
@@ -710,22 +717,94 @@ mod tests {
     /// to its two consumers); it must be the block the model integrates.
     #[test]
     fn hull_yaw_damping_is_the_models() {
-        let p = example();
-        let model = coxswain_model::Fossen3Dof::new(&p).unwrap();
-        let hull = SwayYaw::new(&p);
-        let m_vr = p.mass_kg * p.x_g_m - p.y_rdot;
-        let m_rv = p.mass_kg * p.x_g_m - p.n_vdot;
-        let (m_v, m_r) = (p.mass_kg - p.y_vdot, p.izz_kg_m2 - p.n_rdot);
-        for u in [-1.5, 0.5, 1.0, 2.0, 3.0] {
-            // N = -M J on the sway-yaw block.
-            let j = model.jacobian_nu(nalgebra::Vector3::new(u, 0.0, 0.0));
-            let n = |i: usize, k: usize| {
-                let row = if i == 1 { [m_v, m_vr] } else { [m_rv, m_r] };
-                -(row[0] * j[(1, k)] + row[1] * j[(2, k)])
-            };
-            let expected = n(2, 2) - n(2, 1) * n(1, 2) / n(1, 1);
-            let got = hull.yaw_damping(u);
-            assert!((got - expected).abs() < 1e-9, "u {u}: {got} vs {expected}");
+        // The example, and one with its centre of gravity off midship.
+        let aft = Fossen3DofParams {
+            x_g_m: -0.3,
+            izz_kg_m2: 118.1 + 210.0 * 0.09,
+            ..example()
+        };
+        for p in [example(), aft] {
+            let model = coxswain_model::Fossen3Dof::new(&p).unwrap();
+            let hull = SwayYaw::new(&p);
+            let m_c = p.mass_kg * p.x_g_m - 0.5 * (p.y_rdot + p.n_vdot);
+            let (m_v, m_r) = (p.mass_kg - p.y_vdot, p.izz_kg_m2 - p.n_rdot);
+            for u in [-1.5, 0.5, 1.0, 2.0, 3.0] {
+                // N = -M J on the sway-yaw block.
+                let j = model.jacobian_nu(nalgebra::Vector3::new(u, 0.0, 0.0));
+                let n = |i: usize, k: usize| {
+                    let row = if i == 1 { [m_v, m_c] } else { [m_c, m_r] };
+                    -(row[0] * j[(1, k)] + row[1] * j[(2, k)])
+                };
+                let expected = n(2, 2) - n(2, 1) * n(1, 2) / n(1, 1);
+                let got = hull.yaw_damping(u);
+                assert!((got - expected).abs() < 1e-9, "u {u}: {got} vs {expected}");
+            }
+        }
+    }
+
+    /// The slowest decay of the linear heading loop on a straight run at u,
+    /// over sway, yaw rate and heading, with the gains guidance applies
+    /// there.
+    fn heading_loop_decay(p: &Fossen3DofParams, u: f64) -> f64 {
+        let model = coxswain_model::Fossen3Dof::new(p).unwrap();
+        let g = Guidance::new(
+            &VesselConfig {
+                estimator: EstimatorConfig {
+                    model: ModelParams::Fossen3Dof(*p),
+                    ..config().estimator
+                },
+                ..config()
+            },
+            ActuationCapability::FULL,
+        );
+        let nu = nalgebra::Vector3::new(u, 0.0, 0.0);
+        let j = model.jacobian_nu(nu);
+        let yaw = |n: f64| ForceDemand {
+            surge_n: 0.0,
+            sway_n: 0.0,
+            yaw_nm: n,
+        };
+        let b = model.nu_dot(nu, &yaw(1.0)) - model.nu_dot(nu, &yaw(0.0));
+        let (kp, kd) = (g.gains.kp_psi, g.kd_psi_at(u));
+        #[rustfmt::skip]
+        let a = nalgebra::Matrix3::new(
+            j[(1, 1)], j[(1, 2)] - b[1] * kd, -b[1] * kp,
+            j[(2, 1)], j[(2, 2)] - b[2] * kd, -b[2] * kp,
+            0.0,       1.0,                   0.0,
+        );
+        -a.complex_eigenvalues()
+            .iter()
+            .map(|e| e.re)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// What the heading loop achieves, linearized on a straight run: stable
+    /// at every speed, ahead and astern, on the example and on a hull
+    /// without D-042's terms (the old example's numbers), but slower than
+    /// the 0.5 rad/s designed for. The floors pin it where it is; raising
+    /// them is tuning, which waits for identification (TASKS).
+    #[test]
+    fn heading_loop_settles_at_every_speed() {
+        #[rustfmt::skip]
+        let diagonal = Fossen3DofParams {
+            mass_kg: 210.0, izz_kg_m2: 155.0,
+            x_udot: -18.0, y_vdot: -140.0, n_rdot: -20.0,
+            x_u: -35.0, y_v: -220.0, n_r: -110.0,
+            ..Default::default()
+        };
+        for u in [0.5, 1.0, 2.0, 3.0, 5.0] {
+            let d = heading_loop_decay(&example(), u);
+            assert!(d > 0.1, "example at {u} m/s: {d}");
+        }
+        for u in [-0.5, -1.0] {
+            let d = heading_loop_decay(&example(), u);
+            assert!(d > 0.05, "example at {u} m/s: {d}");
+        }
+        for u in [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 5.0] {
+            for p in [example(), diagonal] {
+                let d = heading_loop_decay(&p, u);
+                assert!(d > 0.01, "{p:?} at {u} m/s: {d}");
+            }
         }
     }
 
