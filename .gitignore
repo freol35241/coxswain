@@ -7,6 +7,7 @@
 # own Cargo.lock, see its Cargo.toml), so `/target` above does not cover its
 # build output; it gets its own target dir at build time.
 crates/coxswain-xprofile-target/target/
+crates/coxswain-conn-h753/target/
 
 # Compiled manifest blobs are commissioning artifacts, not source.
 *.cxmanifest

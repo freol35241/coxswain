@@ -28,7 +28,9 @@ members = [
 # keeps `cargo test --workspace` from ever trying to link an ARM-only binary
 # for the host target, and (b) keeps cortex-m/cortex-m-rt/panic-semihosting
 # out of the root Cargo.lock entirely.
-exclude = ["crates/coxswain-xprofile-target"]
+# crates/coxswain-conn-h753 (the H7 firmware) is excluded for the same
+# reasons.
+exclude = ["crates/coxswain-xprofile-target", "crates/coxswain-conn-h753"]
 
 [workspace.package]
 version = "0.1.0"

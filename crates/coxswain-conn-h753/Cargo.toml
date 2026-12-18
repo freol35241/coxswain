@@ -1,0 +1,45 @@
+# Conn-node firmware for the NUCLEO-H753ZI reference profile (D-010, D-012,
+# D-016; TASKS Phase 8). Excluded from the root workspace for the same reason
+# as coxswain-xprofile-target: thumbv7em-only binaries whose embedded runtime
+# dependencies must never enter the root Cargo.lock or `cargo test --workspace`.
+#
+# Bring-up rungs, one binary each:
+# - hello: clocks, executor, time driver, LEDs, defmt over RTT.
+# - scenario_check: the coxswain-xprofile-scenario run on the real H7, the
+#   bench half of the Phase 8 "same scenario on host and on the H7" milestone.
+#
+# Dependency justifications:
+# - embassy-stm32, embassy-executor, embassy-time: the H7 binding D-006 and
+#   D-012 name.
+# - cortex-m, cortex-m-rt: reset/vector runtime and the DWT cycle counter.
+# - cortex-m-semihosting: a clean exit code to `probe-rs run`, as the QEMU
+#   harness uses one.
+# - defmt, defmt-rtt, panic-probe: logging and panics over the debug probe,
+#   the probe-rs runner .cargo/config.toml already stages.
+[package]
+name = "coxswain-conn-h753"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
+embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5", features = ["defmt"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+# Same reasoning as coxswain-xprofile-target: overflow checks stay on in
+# every profile the bench runs.
+overflow-checks = true
+debug = 2

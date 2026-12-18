@@ -275,6 +275,8 @@ this before freezing far-end firmware.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
 - [ ] Bench milestone: the same simulator scenario passing on host and on the
       H7 (fed over a test harness), byte-identical supervisor decisions.
+      Started: `coxswain-conn-h753` runs the xprofile scenario on the board and
+      `coxswain-xprofile-check` diffs it (opt-in, COXSWAIN_H753_PROBE=1).
 - [ ] Direct PWM output backend (bus kind "pwm") on H7 timer pins: safe timer
       defaults backed by the hardware watchdog; the hosted profile continues
       to refuse this bus kind at boot (D-027). After a watchdog reset the

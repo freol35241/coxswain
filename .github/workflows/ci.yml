@@ -29,6 +29,13 @@ jobs:
         working-directory: crates/coxswain-xprofile-target
       - run: RUSTFLAGS="" cargo clippy --target thumbv7em-none-eabihf --bins -- -D warnings
         working-directory: crates/coxswain-xprofile-target
+      # crates/coxswain-conn-h753 (the H7 firmware) is excluded the same way.
+      # clippy does not link, so the root config's flip-link is never invoked
+      # and its flags can stay in force.
+      - run: cargo fmt --check
+        working-directory: crates/coxswain-conn-h753
+      - run: cargo clippy --target thumbv7em-none-eabihf --bins -- -D warnings
+        working-directory: crates/coxswain-conn-h753
       # Installs the pinned zenohd the integration tests spawn, and (new)
       # qemu-system-arm, which lets coxswain-xprofile-check's tests/
       # xprofile.rs actually execute CLAUDE.md invariant 5 under `cargo test
