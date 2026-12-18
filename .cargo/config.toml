@@ -4,3 +4,8 @@
 [target.thumbv7em-none-eabihf]
 runner = "probe-rs run --chip STM32H753ZITx"
 rustflags = ["-C", "linker=flip-link", "-C", "link-arg=-Tlink.x", "-C", "link-arg=--nmagic"]
+
+# defmt compiles out everything below `error` unless DEFMT_LOG says
+# otherwise; the bring-up binaries log at info.
+[env]
+DEFMT_LOG = "info"

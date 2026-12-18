@@ -13,6 +13,11 @@
 //! pattern: a runtime probe, not a feature/cfg gate, so the same test is
 //! correct on a bare host and in the devcontainer/CI image alike.
 //!
+//! The same comparison runs against the real NUCLEO-H753ZI when asked to
+//! (`COXSWAIN_H753_PROBE=1`): crates/coxswain-conn-h753's scenario_check
+//! binary, flashed and run by `probe-rs`. Opt-in rather than probed, since
+//! running it reflashes whatever board is attached.
+//!
 //! See this file's `field_name` for the fixed field layout
 //! (coxswain_xprofile_scenario::Record::for_each_field's order) used to
 //! turn a divergent field index back into "which quantity, decision or raw
@@ -27,6 +32,8 @@ use coxswain_xprofile_scenario::{FIELDS_PER_RECORD, NUM_TICKS, run};
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 const QEMU_TIMEOUT: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+const H753_CHIP: &str = "STM32H753ZITx";
 
 fn target_crate_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR is crates/coxswain-xprofile-check; the target crate
@@ -85,6 +92,55 @@ fn build_target_bin(bin: &str) -> PathBuf {
         .join("thumbv7em-none-eabihf")
         .join("debug")
         .join(bin)
+}
+
+/// `None` (skip) unless `COXSWAIN_H753_PROBE` is set. Opt-in, not probed:
+/// a debug probe on the bus does not mean the board on it may be reflashed.
+fn require_h753() -> Option<()> {
+    if std::env::var_os("COXSWAIN_H753_PROBE").is_none() {
+        eprintln!(
+            "xprofile: skipping the NUCLEO-H753ZI run; set COXSWAIN_H753_PROBE=1 with the board \
+             attached and probe-rs on PATH to flash and run it."
+        );
+        return None;
+    }
+    Some(())
+}
+
+/// Builds crates/coxswain-conn-h753's scenario_check in release, with the
+/// root .cargo/config.toml's flags left in force (flip-link and link.x are
+/// that crate's real link setup), and returns the ELF's path.
+fn build_h753_scenario() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("coxswain-conn-h753");
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&dir).args([
+        "build",
+        "--release",
+        "--target",
+        "thumbv7em-none-eabihf",
+        "--bin",
+        "scenario_check",
+    ]);
+    let (status, output) = spawn_and_capture(cmd, BUILD_TIMEOUT, "cargo build (conn-h753)");
+    assert!(
+        status.success(),
+        "cargo build of coxswain-conn-h753 scenario_check failed:\n{output}"
+    );
+    dir.join("target")
+        .join("thumbv7em-none-eabihf")
+        .join("release")
+        .join("scenario_check")
+}
+
+/// Flashes and runs `elf` on the attached board; `probe-rs run` returns
+/// when the firmware exits over semihosting, with its exit status.
+fn run_on_h753(elf: &Path) -> (std::process::ExitStatus, String) {
+    let mut cmd = Command::new("probe-rs");
+    cmd.args(["run", "--chip", H753_CHIP]).arg(elf);
+    spawn_and_capture(cmd, PROBE_TIMEOUT, "probe-rs run")
 }
 
 /// Runs `elf` under QEMU's mps2-an500 (Cortex-M7 + FPU) with ARM
@@ -152,8 +208,9 @@ fn spawn_and_capture(
     (status, out)
 }
 
-/// Parses `TICK <i> <hex u64>...` lines out of the target's semihosting
-/// output into `[[u64; FIELDS_PER_RECORD]; NUM_TICKS]`. Panics with the raw
+/// Parses `TICK <i> <hex u64>...` lines out of the target's semihosting or
+/// defmt output (anything before `TICK ` on a line, such as a log prefix
+/// added by the defmt printer, is ignored) into `[[u64; FIELDS_PER_RECORD]; NUM_TICKS]`. Panics with the raw
 /// output on any structural mismatch (missing DONE, wrong tick count, wrong
 /// field count): those are harness bugs or a crashed/truncated run, not a
 /// numeric divergence, and deserve the full dump rather than a diffed field.
@@ -161,11 +218,11 @@ fn parse_target_output(raw: &str) -> Vec<[u64; FIELDS_PER_RECORD]> {
     let mut records = Vec::with_capacity(NUM_TICKS);
     let mut saw_done = false;
     for line in raw.lines() {
-        if line == "DONE" {
+        if line.trim_end().ends_with("DONE") {
             saw_done = true;
             continue;
         }
-        let Some(rest) = line.strip_prefix("TICK ") else {
+        let Some(rest) = line.find("TICK ").map(|at| &line[at + "TICK ".len()..]) else {
             continue;
         };
         let mut parts = rest.split_whitespace();
@@ -300,21 +357,12 @@ fn ulp_distance(a_bits: u64, b_bits: u64) -> u64 {
     a_bits.abs_diff(b_bits)
 }
 
-#[test]
-fn estimator_guidance_supervisor_match_on_thumbv7em_under_qemu() {
-    let Some(()) = require_qemu() else {
-        return;
-    };
-
-    let elf = build_target_bin("scenario_check");
-    let (status, raw) = run_under_qemu(&elf);
-    assert!(
-        status.success(),
-        "scenario_check exited with {status:?} under qemu (a target-side panic exits nonzero \
-         via panic-semihosting's \"exit\" feature); raw output:\n{raw}"
-    );
-
-    let target = parse_target_output(&raw);
+/// Diffs the target's parsed trajectory against the host run, tick by tick
+/// and field by field. Returns on an exact match; panics on the first
+/// divergence, naming the field and whether it is a decision. `profile`
+/// names the target side in the message.
+fn assert_matches_host(raw: &str, profile: &str) {
+    let target = parse_target_output(raw);
     let host = host_records();
     assert_eq!(host.len(), target.len());
 
@@ -345,8 +393,8 @@ fn estimator_guidance_supervisor_match_on_thumbv7em_under_qemu() {
 
     let ulp = if is_decision { 0 } else { ulp_distance(hb, tb) };
     panic!(
-        "host/target trajectories diverge at tick {tick}/{NUM_TICKS}, field '{name}' \
-         (decision: {is_decision}): host=0x{hb:016x} ({:e}) target=0x{tb:016x} ({:e}), ulp={ulp}. \
+        "host/{profile} trajectories diverge at tick {tick}/{NUM_TICKS}, field '{name}' \
+         (decision: {is_decision}): host=0x{hb:016x} ({:e}) {profile}=0x{tb:016x} ({:e}), ulp={ulp}. \
          {total_diffs} of {} total fields differ across the run; decision-field divergence: \
          {decision_divergence}. See diary/2026-07-14.md and the proposed DECISIONS.md entry for \
          the characterization and what this means for invariant 5.",
@@ -354,6 +402,23 @@ fn estimator_guidance_supervisor_match_on_thumbv7em_under_qemu() {
         f64::from_bits(tb),
         NUM_TICKS * FIELDS_PER_RECORD,
     );
+}
+
+#[test]
+fn estimator_guidance_supervisor_match_on_thumbv7em_under_qemu() {
+    let Some(()) = require_qemu() else {
+        return;
+    };
+
+    let elf = build_target_bin("scenario_check");
+    let (status, raw) = run_under_qemu(&elf);
+    assert!(
+        status.success(),
+        "scenario_check exited with {status:?} under qemu (a target-side panic exits nonzero \
+         via panic-semihosting's \"exit\" feature); raw output:\n{raw}"
+    );
+
+    assert_matches_host(&raw, "qemu");
 }
 
 /// Cross-profile check for the blob.rs finding flagged for this task: a
@@ -383,4 +448,26 @@ fn blob_overflow_is_rejected_not_panicked_on_thumbv7em_under_qemu() {
         "blob_overflow_check exited 0 but did not report the expected clean rejection; raw \
          output:\n{raw}"
     );
+}
+
+/// The Phase 8 bench milestone's first half: the same scenario on the real
+/// H753, compared bit for bit with the host run. Also prints the firmware's
+/// tick timing line (see `--nocapture`).
+#[test]
+fn estimator_guidance_supervisor_match_on_nucleo_h753() {
+    let Some(()) = require_h753() else {
+        return;
+    };
+
+    let elf = build_h753_scenario();
+    let (status, raw) = run_on_h753(&elf);
+    assert!(
+        status.success(),
+        "scenario_check exited with {status:?} on the H753 (a panic exits nonzero via \
+         panic-probe); raw output:\n{raw}"
+    );
+    if let Some(timing) = raw.lines().find(|l| l.contains("TIMING ")) {
+        eprintln!("h753: {}", timing.trim());
+    }
+    assert_matches_host(&raw, "h753");
 }
