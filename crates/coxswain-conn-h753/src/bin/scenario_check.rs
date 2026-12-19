@@ -60,34 +60,6 @@ impl core::fmt::Write for LineBuf {
     }
 }
 
-/// Spins until a host has attached to RTT, so no tick line is lost.
-///
-/// defmt-rtt starts its up channel in non-blocking mode, dropping writes
-/// that do not fit its buffer, and `probe-rs run` only finds the control
-/// block after the firmware is already running: a ~1 KB tick line every
-/// ~1 ms overflows the buffer before the host attaches, and the first few
-/// ticks vanish (3 to 9 on the bench). On attaching, probe-rs switches the
-/// channel to block-if-full, the same flag defmt-rtt reads as "host
-/// connected"; from then on writes wait for the host instead of dropping.
-/// The flags word sits at a fixed offset in the SEGGER RTT control block:
-/// 16-byte id, max_up and max_down (u32 each), then up channel 0's name,
-/// buffer, size, write and read (u32 each) before its flags.
-fn wait_for_rtt_host() {
-    const UP0_FLAGS_OFFSET: usize = 16 + 4 + 4 + 5 * 4;
-    const MODE_MASK: u32 = 0b11;
-    const MODE_BLOCK_IF_FULL: u32 = 2;
-
-    unsafe extern "C" {
-        static _SEGGER_RTT: u8;
-    }
-    let flags = (&raw const _SEGGER_RTT)
-        .wrapping_add(UP0_FLAGS_OFFSET)
-        .cast::<u32>();
-    // SAFETY: defmt-rtt defines _SEGGER_RTT with the layout above, and the
-    // flags word is an aligned u32 the probe writes over the debug port.
-    while unsafe { flags.read_volatile() } & MODE_MASK != MODE_BLOCK_IF_FULL {}
-}
-
 #[entry]
 fn main() -> ! {
     let _p = embassy_stm32::init(clocks());
@@ -100,7 +72,7 @@ fn main() -> ! {
     cp.DCB.enable_trace();
     cp.DWT.enable_cycle_counter();
 
-    wait_for_rtt_host();
+    coxswain_conn_h753::rtt::wait_for_host();
     println!("SCENARIO start, {=u32} ticks", NUM_TICKS as u32);
 
     let mut line = LineBuf::new();

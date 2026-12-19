@@ -277,6 +277,9 @@ this before freezing far-end firmware.
       Safe mode is only reported until the supervisor runs on the H7.
 - [ ] zenoh-pico uplink for the Keelson adapter subset.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
+      Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
+      opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and
+      checks the next boot reports the watchdog. Self-test not started.
 - [ ] Bench milestone: the same simulator scenario passing on host and on the
       H7 (fed over a test harness), byte-identical supervisor decisions.
       Started: `coxswain-conn-h753` runs the xprofile scenario on the board and

@@ -61,8 +61,13 @@ pub fn build_h753_bin(bin: &str) -> PathBuf {
 /// Flashes and runs `elf` on the attached board; `probe-rs run` returns
 /// when the firmware exits over semihosting, with its exit status.
 pub fn run_on_h753(elf: &Path) -> (std::process::ExitStatus, String) {
+    run_on_h753_with(elf, &[])
+}
+
+/// `run_on_h753` with extra `probe-rs run` arguments.
+pub fn run_on_h753_with(elf: &Path, extra: &[&str]) -> (std::process::ExitStatus, String) {
     let mut cmd = Command::new("probe-rs");
-    cmd.args(["run", "--chip", H753_CHIP]).arg(elf);
+    cmd.args(["run", "--chip", H753_CHIP]).args(extra).arg(elf);
     spawn_and_capture(cmd, PROBE_TIMEOUT, "probe-rs run")
 }
 
