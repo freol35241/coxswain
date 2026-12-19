@@ -7,8 +7,12 @@
 # - hello: clocks, executor, time driver, LEDs, defmt over RTT.
 # - scenario_check: the coxswain-xprofile-scenario run on the real H7, the
 #   bench half of the Phase 8 "same scenario on host and on the H7" milestone.
+# - boot_check: manifest bank selection from flash (A, else B, else safe
+#   mode), reporting which bank booted and why any was rejected.
 #
 # Dependency justifications:
+# - coxswain-manifest: the no_std blob reader and bank selection (D-017),
+#   default features only, so no TOML or signing code reaches the firmware.
 # - embassy-stm32, embassy-executor, embassy-time: the H7 binding D-006 and
 #   D-012 name.
 # - cortex-m, cortex-m-rt: reset/vector runtime and the DWT cycle counter.
@@ -24,6 +28,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+coxswain-manifest = { path = "../coxswain-manifest" }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }

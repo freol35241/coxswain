@@ -8,7 +8,7 @@
 mod blob;
 mod types;
 
-pub use blob::{ReadError, manifest_hash, read};
+pub use blob::{Bank, ReadError, Selection, manifest_hash, read, read_bank, read_into, select};
 pub use types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
     CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,

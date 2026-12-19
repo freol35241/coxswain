@@ -19,6 +19,7 @@
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::types::{CompiledManifest, SCHEMA_VERSION};
@@ -62,6 +63,22 @@ impl core::error::Error for ReadError {}
 /// Parse and verify a blob: framing, CRC, signature against the supplied
 /// public key, then postcard decode. no_std; no allocation.
 pub fn read(blob: &[u8], public_key: &[u8; 32]) -> Result<CompiledManifest, ReadError> {
+    let mut manifest = None;
+    read_into(blob, public_key, &mut manifest)?;
+    Ok(manifest.expect("read_into fills the manifest on success"))
+}
+
+/// `read`, decoding into a slot the caller owns, which is `Some` exactly when
+/// this returns `Ok`. For the conn node: the manifest is ~16 KiB, and
+/// returning it by value through each layer of the decode puts a copy in
+/// every frame (over 128 KiB of stack on the H7, which has 128 KiB of
+/// DTCM). With the slot in a static it exists once.
+pub fn read_into(
+    blob: &[u8],
+    public_key: &[u8; 32],
+    manifest: &mut Option<CompiledManifest>,
+) -> Result<(), ReadError> {
+    *manifest = None;
     if blob.len() < HEADER_LEN {
         return Err(ReadError::Truncated);
     }
@@ -113,12 +130,15 @@ pub fn read(blob: &[u8], public_key: &[u8; 32]) -> Result<CompiledManifest, Read
     key.verify_strict(&blob[..sig_at], &signature)
         .map_err(|_| ReadError::BadSignature)?;
 
-    let (manifest, rest) = postcard::take_from_bytes::<CompiledManifest>(&blob[HEADER_LEN..crc_at])
-        .map_err(|_| ReadError::Decode)?;
-    if !rest.is_empty() {
+    // The deserializer driven directly rather than through
+    // postcard::take_from_bytes, one less frame holding a manifest.
+    let mut de = postcard::Deserializer::from_bytes(&blob[HEADER_LEN..crc_at]);
+    let decoded = CompiledManifest::deserialize(&mut de).map_err(|_| ReadError::Decode)?;
+    if !de.finalize().map_err(|_| ReadError::Decode)?.is_empty() {
         return Err(ReadError::Decode);
     }
-    Ok(manifest)
+    *manifest = Some(decoded);
+    Ok(())
 }
 
 /// SHA-256 over the entire blob, signature included. This is the hash
@@ -126,6 +146,82 @@ pub fn read(blob: &[u8], public_key: &[u8; 32]) -> Result<CompiledManifest, Read
 /// in DECISIONS.md.
 pub fn manifest_hash(blob: &[u8]) -> [u8; 32] {
     Sha256::digest(blob).into()
+}
+
+/// `read_into` on the blob at the start of a flash bank. A bank is larger
+/// than the blob it holds and the rest is erased flash, so the bank is cut
+/// to the length the header declares first. A header claiming more than the
+/// bank holds reads as `Truncated`; erased flash reads as `BadMagic`.
+/// Returns the blob's exact bytes, which `manifest_hash` covers.
+pub fn read_bank<'a>(
+    bank: &'a [u8],
+    public_key: &[u8; 32],
+    manifest: &mut Option<CompiledManifest>,
+) -> Result<&'a [u8], ReadError> {
+    let declared = bank
+        .get(6..HEADER_LEN)
+        .map(|len| u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize)
+        .and_then(|payload_len| payload_len.checked_add(HEADER_LEN + CRC_LEN + SIG_LEN));
+    // Nothing declared (shorter than a header) or more than the bank holds:
+    // hand `read_into` the whole bank, and it reports the same error a bare
+    // short blob would get, after the magic and version checks.
+    let end = declared.filter(|&n| n <= bank.len()).unwrap_or(bank.len());
+    let blob = &bank[..end];
+    read_into(blob, public_key, manifest).map(|()| blob)
+}
+
+/// The two manifest banks (D-013).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Bank {
+    A,
+    B,
+}
+
+/// The boot-time choice between the banks (D-013, D-017). The manifest
+/// itself goes into the slot passed to `select`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// `bank` verified. `a_rejected` says why bank A was passed over when
+    /// this is bank B, the fallback.
+    Active {
+        bank: Bank,
+        hash: [u8; 32],
+        a_rejected: Option<ReadError>,
+    },
+    /// Neither bank verified. The supervisor runs, but the conn is never
+    /// granted to autonomy (D-013).
+    SafeMode { a: ReadError, b: ReadError },
+}
+
+/// Boot-time bank selection: bank A if it verifies, else bank B, else safe
+/// mode. Every failure counts the same way, a bad signature exactly as a
+/// bad CRC (D-017). A is always preferred; nothing yet needs a selector
+/// that picks the newer of two valid banks. `manifest` is `Some` with the
+/// chosen bank's manifest exactly when the result is `Active`.
+pub fn select(
+    bank_a: &[u8],
+    bank_b: &[u8],
+    public_key: &[u8; 32],
+    manifest: &mut Option<CompiledManifest>,
+) -> Selection {
+    let a_rejected = match read_bank(bank_a, public_key, manifest) {
+        Ok(blob) => {
+            return Selection::Active {
+                bank: Bank::A,
+                hash: manifest_hash(blob),
+                a_rejected: None,
+            };
+        }
+        Err(e) => e,
+    };
+    match read_bank(bank_b, public_key, manifest) {
+        Ok(blob) => Selection::Active {
+            bank: Bank::B,
+            hash: manifest_hash(blob),
+            a_rejected: Some(a_rejected),
+        },
+        Err(b) => Selection::SafeMode { a: a_rejected, b },
+    }
 }
 
 /// Serialize, frame, CRC, and sign a compiled manifest. Signing is
