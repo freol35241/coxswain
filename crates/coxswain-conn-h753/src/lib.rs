@@ -79,3 +79,126 @@ pub mod boot {
         }
     }
 }
+
+/// Why the chip last reset, from RCC_RSR (RM0433 8.7.36).
+pub mod reset {
+    use embassy_stm32::pac::RCC;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, defmt::Format)]
+    pub enum Cause {
+        /// IWDG1 expired: the firmware stopped feeding it. Boots into safe
+        /// mode once there are outputs to make safe (TASKS Phase 8, D-027).
+        IndependentWatchdog,
+        WindowWatchdog,
+        /// An illegal Stop or Standby entry.
+        LowPower,
+        /// SYSRESETREQ: a debug probe's reset, or the firmware's own.
+        Software,
+        PowerOn,
+        Brownout,
+        /// NRST pulled low from outside, such as the NUCLEO's reset button.
+        Pin,
+        /// No flag set: the flags were cleared and nothing reset since.
+        Unknown,
+    }
+
+    impl Cause {
+        /// A short, stable name for logs and the bench test.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::IndependentWatchdog => "iwdg",
+                Self::WindowWatchdog => "wwdg",
+                Self::LowPower => "low-power",
+                Self::Software => "software",
+                Self::PowerOn => "power-on",
+                Self::Brownout => "brownout",
+                Self::Pin => "pin",
+                Self::Unknown => "unknown",
+            }
+        }
+    }
+
+    /// Reads the reset cause and clears the flags, so the next boot sees only
+    /// its own reset. Call once, early in boot.
+    ///
+    /// The flags accumulate until cleared, and several are set together:
+    /// every internal reset also drives NRST, setting the pin flag, and a
+    /// power-on sets the brownout flag too. So the most specific cause wins.
+    pub fn take_cause() -> Cause {
+        let rsr = RCC.rsr().read();
+        let cause = if rsr.iwdg1rstf() {
+            Cause::IndependentWatchdog
+        } else if rsr.wwdg1rstf() {
+            Cause::WindowWatchdog
+        } else if rsr.lpwrrstf() {
+            Cause::LowPower
+        } else if rsr.sftrstf() {
+            Cause::Software
+        } else if rsr.porrstf() {
+            Cause::PowerOn
+        } else if rsr.borrstf() {
+            Cause::Brownout
+        } else if rsr.pinrstf() {
+            Cause::Pin
+        } else {
+            Cause::Unknown
+        };
+        RCC.rsr().modify(|w| w.set_rmvf(true));
+        cause
+    }
+}
+
+/// The independent watchdog (IWDG1), clocked from the LSI and so
+/// independent of the main clock tree.
+pub mod watchdog {
+    use embassy_stm32::Peri;
+    use embassy_stm32::peripherals::IWDG1;
+    use embassy_stm32::wdg::IndependentWatchdog;
+
+    /// Five 100 ms control ticks. Short enough that a hung loop is reset
+    /// well within a second; long enough not to trip on boot work such as
+    /// manifest selection (~9 ms). A first choice, cheap to change.
+    pub const TIMEOUT_US: u32 = 500_000;
+
+    /// Starts IWDG1. Once started it cannot be stopped short of a reset;
+    /// call `pet` at least every `TIMEOUT_US`. It keeps counting while a
+    /// debugger halts the core, so halting on the bench resets the board.
+    pub fn start(iwdg: Peri<'static, IWDG1>) -> IndependentWatchdog<'static, IWDG1> {
+        let mut wdg = IndependentWatchdog::new(iwdg, TIMEOUT_US);
+        wdg.unleash();
+        wdg
+    }
+}
+
+/// The defmt RTT channel the probe reads.
+pub mod rtt {
+    /// Spins until a host has attached to RTT, so no tick line is lost.
+    ///
+    /// defmt-rtt starts its up channel in non-blocking mode, dropping writes
+    /// that do not fit its buffer, and `probe-rs run` only finds the control
+    /// block after the firmware is already running: a ~1 KB tick line every
+    /// ~1 ms overflows the buffer before the host attaches, and the first few
+    /// ticks vanish (3 to 9 on the bench). The same after a reset with the
+    /// probe attached: probe-rs re-attaches only once the new boot has set the
+    /// control block up again. On attaching, probe-rs switches the
+    /// channel to block-if-full, the same flag defmt-rtt reads as "host
+    /// connected"; from then on writes wait for the host instead of dropping.
+    /// The flags word sits at a fixed offset in the SEGGER RTT control block:
+    /// 16-byte id, max_up and max_down (u32 each), then up channel 0's name,
+    /// buffer, size, write and read (u32 each) before its flags.
+    pub fn wait_for_host() {
+        const UP0_FLAGS_OFFSET: usize = 16 + 4 + 4 + 5 * 4;
+        const MODE_MASK: u32 = 0b11;
+        const MODE_BLOCK_IF_FULL: u32 = 2;
+
+        unsafe extern "C" {
+            static _SEGGER_RTT: u8;
+        }
+        let flags = (&raw const _SEGGER_RTT)
+            .wrapping_add(UP0_FLAGS_OFFSET)
+            .cast::<u32>();
+        // SAFETY: defmt-rtt defines _SEGGER_RTT with the layout above, and the
+        // flags word is an aligned u32 the probe writes over the debug port.
+        while unsafe { flags.read_volatile() } & MODE_MASK != MODE_BLOCK_IF_FULL {}
+    }
+}
