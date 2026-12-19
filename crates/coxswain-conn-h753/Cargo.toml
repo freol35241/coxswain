@@ -11,10 +11,15 @@
 #   mode), reporting which bank booted and why any was rejected.
 # - watchdog_check: arms the independent watchdog, stops feeding it, and
 #   reports the watchdog reset on the next boot.
+# - conn: the conn node itself. Boots (reset cause, manifest bank, mode),
+#   then runs the estimator and supervisor on the 100 ms tick and feeds the
+#   watchdog.
 #
 # Dependency justifications:
 # - coxswain-manifest: the no_std blob reader and bank selection (D-017),
 #   default features only, so no TOML or signing code reaches the firmware.
+# - coxswain-contract, coxswain-estimator, coxswain-supervisor: the conn
+#   loop the `conn` binary runs. Guidance joins when there are outputs.
 # - embassy-stm32, embassy-executor, embassy-time: the H7 binding D-006 and
 #   D-012 name. "unstable-pac" exposes the register definitions, for the
 #   reset flags (RCC_RSR), which embassy has no driver for.
@@ -31,7 +36,10 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+coxswain-contract = { path = "../coxswain-contract" }
+coxswain-estimator = { path = "../coxswain-estimator" }
 coxswain-manifest = { path = "../coxswain-manifest" }
+coxswain-supervisor = { path = "../coxswain-supervisor" }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any", "unstable-pac"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }

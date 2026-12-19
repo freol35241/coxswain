@@ -24,20 +24,9 @@ use cortex_m_semihosting::debug;
 use defmt::println;
 use {defmt_rtt as _, panic_probe as _};
 
-use coxswain_conn_h753::boot::{self, MANIFEST_PUBKEY_IS_TEST, reason};
+use coxswain_conn_h753::boot::{self, MANIFEST_PUBKEY_IS_TEST, hex, reason};
 use coxswain_conn_h753::{SYSCLK_HZ, clocks};
 use coxswain_manifest::{Bank, CompiledManifest, Selection};
-
-/// Lowercase hex of a 32-byte hash.
-fn hex(bytes: &[u8; 32]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (pair, byte) in out.chunks_exact_mut(2).zip(bytes) {
-        pair[0] = DIGITS[usize::from(byte >> 4)];
-        pair[1] = DIGITS[usize::from(byte & 0x0f)];
-    }
-    out
-}
 
 #[entry]
 fn main() -> ! {

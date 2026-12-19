@@ -17,7 +17,7 @@ date           = "2026-07-08"
 # ------------------------------------------------------------
 [conn_node]
 board          = "nucleo-h753zi"     # hardware profile, not necessarily fabricated hardware (D-016)
-watchdog_ms    = 250                 # hardware watchdog kick interval
+watchdog_ms    = 250                 # hardware watchdog timeout
 self_sufficient = true               # declared, compiler-checked (D-034)
 
 # ------------------------------------------------------------

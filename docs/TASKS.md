@@ -274,7 +274,11 @@ this before freezing far-end firmware.
       Started: `boot_check` selects bank A, else B, else safe mode from flash
       bank 2 with the build-time public key, and an opt-in bench test
       (`tests/h753_boot.rs`, COXSWAIN_H753_PROBE=1) covers it on the board.
-      Safe mode is only reported until the supervisor runs on the H7.
+      The `conn` binary runs the estimator and supervisor on the 100 ms tick
+      with the manifest's watchdog timeout; safe mode (no manifest, or after
+      a watchdog reset) starts with the conn unheld, covered on the board by
+      `tests/h753_conn.rs`. Open: what the supervisor runs on with no
+      manifest (today it does not run).
 - [ ] zenoh-pico uplink for the Keelson adapter subset.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an

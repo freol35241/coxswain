@@ -62,7 +62,7 @@ date           = "2026-07-08"
 # ------------------------------------------------------------
 [conn_node]
 board          = "nucleo-h753zi"     # hardware profile, not necessarily fabricated hardware (D-016)
-watchdog_ms    = 250                 # hardware watchdog kick interval
+watchdog_ms    = 250                 # hardware watchdog timeout
 self_sufficient = true               # declared, compiler-checked (D-034)
 
 # ------------------------------------------------------------
@@ -457,6 +457,9 @@ max_yaw_nm         = 60.0
   correctly-selected sub-table at parse time
 - Every referenced bus/port exists on the declared `conn_node.board` profile
   (a profile per D-016: the hosted profile and dev boards are legitimate values)
+- `conn_node.watchdog_ms` is longer than the 100 ms control tick (a shorter
+  timeout would reset the node every tick) and at most 32 768 ms, the
+  longest the reference H7's independent watchdog can count
 - `estimator.*` references only `inner_loop` sensors of the fitting role, with no
   sensor listed twice in a set (the sets are unordered, D-032)
 - `role = "ais"` implies `license = "enrichment"` (D-014)
