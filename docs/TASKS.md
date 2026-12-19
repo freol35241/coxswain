@@ -286,7 +286,12 @@ this before freezing far-end firmware.
       COXSWAIN_H753_PROBE=1 and COXSWAIN_H753_ETH=1) for UDP both ways and
       ping against a host port on 10.10.20.1/24. A zenoh-nostd session over
       TCP, pub and sub both ways, straight to a host peer and through
-      zenohd (`tests/h753_zenoh.rs`). Open: Keelson payloads; reconnect.
+      zenohd (`tests/h753_zenoh.rs`). In `conn`: the control loop runs
+      on an interrupt executor above the network; the uplink publishes an
+      interim text status and reconnects with backoff, checked on the board
+      by killing and restarting zenohd mid-run (`tests/h753_uplink.rs`).
+      Open: Keelson payloads; the router endpoint and board address as
+      manifest data.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and
