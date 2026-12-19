@@ -400,3 +400,239 @@ pub mod net {
         h
     }
 }
+
+/// Entropy for the one consumer that needs it: zenoh-nostd's session id,
+/// which it draws through `getrandom`. Seeded once at boot from the H7's
+/// hardware RNG, then stretched with SplitMix64. A per-boot id is all Zenoh
+/// asks for; nothing here is a secret (the network is trusted, D-034).
+pub mod entropy {
+    use core::cell::Cell;
+
+    use critical_section::Mutex;
+    use embassy_stm32::peripherals::RNG;
+    use embassy_stm32::rng::{self, Rng};
+    use embassy_stm32::{Peri, bind_interrupts};
+
+    bind_interrupts!(struct Irqs {
+        HASH_RNG => rng::InterruptHandler<RNG>;
+    });
+
+    static STATE: Mutex<Cell<Option<u64>>> = Mutex::new(Cell::new(None));
+
+    /// Seeds the generator from the hardware RNG. Call once at boot, before
+    /// anything opens a zenoh session.
+    pub fn seed(rng: Peri<'static, RNG>) {
+        let seed = Rng::new(rng, Irqs).next_u64();
+        critical_section::with(|cs| STATE.borrow(cs).set(Some(seed)));
+    }
+
+    fn fill(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+        critical_section::with(|cs| {
+            let cell = STATE.borrow(cs);
+            let mut state = cell.get().ok_or(getrandom::Error::UNSUPPORTED)?;
+            for chunk in dest.chunks_mut(8) {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+            }
+            cell.set(Some(state));
+            Ok(())
+        })
+    }
+
+    getrandom::register_custom_getrandom!(fill);
+}
+
+/// zenoh-nostd over embassy-net: TCP links for one zenoh session, the
+/// uplink toward the vessel's router (or, on the bench, a host peer).
+/// Written here rather than taken from zenoh-nostd's own embassy platform
+/// crate, which pins an older embassy-net than this firmware's.
+pub mod uplink {
+    use core::cell::Cell;
+    use core::net::SocketAddr;
+
+    use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
+    use embassy_net::{IpAddress, IpEndpoint, Stack};
+    use embedded_io_async::{Read, Write};
+    use zenoh_nostd::platform::{
+        Endpoint, LinkError, ZLink, ZLinkInfo, ZLinkManager, ZLinkRx, ZLinkTx,
+    };
+    use zenoh_nostd::session::zenoh::storage::RawOrBox;
+    use zenoh_nostd::session::{
+        FixedCapacityGetCallbacks, FixedCapacityQueryableCallbacks, FixedCapacitySubCallbacks,
+        TransportLinkManager, ZSessionConfig,
+    };
+
+    /// zenoh's batch size on this link, and the size of each TCP buffer.
+    pub const MTU: usize = 1024;
+
+    type Buffers = (&'static mut [u8; MTU], &'static mut [u8; MTU]);
+
+    /// One TCP connection's worth of buffers: the session opens one link,
+    /// and this trial does not reconnect.
+    pub struct TcpLinkManager {
+        stack: Stack<'static>,
+        buffers: Cell<Option<Buffers>>,
+    }
+
+    impl TcpLinkManager {
+        /// Call once: the buffers are a single static, and a second call
+        /// panics.
+        pub fn new(stack: Stack<'static>) -> Self {
+            let rx = cortex_m::singleton!(: [u8; MTU] = [0; MTU]).unwrap();
+            let tx = cortex_m::singleton!(: [u8; MTU] = [0; MTU]).unwrap();
+            Self {
+                stack,
+                buffers: Cell::new(Some((rx, tx))),
+            }
+        }
+
+        fn endpoint(endpoint: &Endpoint<'_>) -> Result<IpEndpoint, LinkError> {
+            if endpoint.protocol().as_str() != "tcp" {
+                return Err(LinkError::CouldNotParseProtocol);
+            }
+            match SocketAddr::try_from(endpoint.address())? {
+                SocketAddr::V4(v4) => Ok(IpEndpoint::new(IpAddress::Ipv4(*v4.ip()), v4.port())),
+                SocketAddr::V6(_) => Err(LinkError::CouldNotConnect),
+            }
+        }
+
+        fn socket(&self) -> Result<TcpSocket<'static>, LinkError> {
+            let (rx, tx) = self.buffers.take().ok_or(LinkError::CouldNotConnect)?;
+            Ok(TcpSocket::new(self.stack, rx, tx))
+        }
+    }
+
+    impl ZLinkManager for TcpLinkManager {
+        type Link<'a>
+            = TcpLink
+        where
+            Self: 'a;
+
+        async fn connect(&self, endpoint: Endpoint<'_>) -> Result<TcpLink, LinkError> {
+            let remote = Self::endpoint(&endpoint)?;
+            let mut socket = self.socket()?;
+            socket
+                .connect(remote)
+                .await
+                .map_err(|_| LinkError::CouldNotConnect)?;
+            socket.set_nagle_enabled(false);
+            Ok(TcpLink(socket))
+        }
+
+        async fn listen(&self, endpoint: Endpoint<'_>) -> Result<TcpLink, LinkError> {
+            let local = Self::endpoint(&endpoint)?;
+            let mut socket = self.socket()?;
+            socket
+                .accept(local)
+                .await
+                .map_err(|_| LinkError::CouldNotConnect)?;
+            socket.set_nagle_enabled(false);
+            Ok(TcpLink(socket))
+        }
+    }
+
+    pub struct TcpLink(TcpSocket<'static>);
+    pub struct TcpLinkTx<'a>(TcpWriter<'a>);
+    pub struct TcpLinkRx<'a>(TcpReader<'a>);
+
+    macro_rules! streamed_link_info {
+        ($($ty:ty),*) => {$(
+            impl ZLinkInfo for $ty {
+                fn mtu(&self) -> u16 {
+                    MTU as u16
+                }
+                fn is_streamed(&self) -> bool {
+                    true
+                }
+            }
+        )*};
+    }
+    streamed_link_info!(TcpLink, TcpLinkTx<'_>, TcpLinkRx<'_>);
+
+    async fn write_all(w: &mut impl Write, buf: &[u8]) -> Result<(), LinkError> {
+        w.write_all(buf).await.map_err(|_| LinkError::LinkTxFailed)
+    }
+    async fn read(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, LinkError> {
+        match r.read(buf).await {
+            // A closed connection reads as 0 bytes; zenoh must see a failure.
+            Ok(0) | Err(_) => Err(LinkError::LinkRxFailed),
+            Ok(n) => Ok(n),
+        }
+    }
+    async fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), LinkError> {
+        r.read_exact(buf).await.map_err(|_| LinkError::LinkRxFailed)
+    }
+
+    impl ZLinkTx for TcpLink {
+        async fn write_all(&mut self, buf: &[u8]) -> Result<(), LinkError> {
+            write_all(&mut self.0, buf).await
+        }
+    }
+    impl ZLinkTx for TcpLinkTx<'_> {
+        async fn write_all(&mut self, buf: &[u8]) -> Result<(), LinkError> {
+            write_all(&mut self.0, buf).await
+        }
+    }
+    impl ZLinkRx for TcpLink {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
+            read(&mut self.0, buf).await
+        }
+        async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LinkError> {
+            read_exact(&mut self.0, buf).await
+        }
+    }
+    impl ZLinkRx for TcpLinkRx<'_> {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
+            read(&mut self.0, buf).await
+        }
+        async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LinkError> {
+            read_exact(&mut self.0, buf).await
+        }
+    }
+
+    impl ZLink for TcpLink {
+        type Tx<'a> = TcpLinkTx<'a>;
+        type Rx<'a> = TcpLinkRx<'a>;
+
+        fn split(&mut self) -> (TcpLinkTx<'_>, TcpLinkRx<'_>) {
+            let (rx, tx) = self.0.split();
+            (TcpLinkTx(tx), TcpLinkRx(rx))
+        }
+    }
+
+    /// The session's configuration: buffer sizes and callback capacities
+    /// (the sizes zenoh-nostd's own examples use on a microcontroller).
+    pub struct Config {
+        transports: TransportLinkManager<TcpLinkManager>,
+    }
+
+    impl Config {
+        /// Needs `entropy::seed` first: the session id is drawn here.
+        pub fn new(links: TcpLinkManager) -> Self {
+            Self {
+                transports: links.into(),
+            }
+        }
+    }
+
+    impl ZSessionConfig for Config {
+        type LinkManager = TcpLinkManager;
+        type Buff = [u8; MTU];
+        type SubCallbacks<'res> = FixedCapacitySubCallbacks<'res, 8, RawOrBox<56>, RawOrBox<600>>;
+        type GetCallbacks<'res> = FixedCapacityGetCallbacks<'res, 8, RawOrBox<1>, RawOrBox<32>>;
+        type QueryableCallbacks<'res> =
+            FixedCapacityQueryableCallbacks<'res, Self, 8, RawOrBox<32>, RawOrBox<952>>;
+
+        fn transports(&self) -> &TransportLinkManager<TcpLinkManager> {
+            &self.transports
+        }
+
+        fn buff(&self) -> [u8; MTU] {
+            [0; MTU]
+        }
+    }
+}

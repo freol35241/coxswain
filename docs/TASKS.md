@@ -284,7 +284,11 @@ this before freezing far-end firmware.
       Started: Ethernet up (embassy-net over the on-board PHY, static
       10.10.20.2/24), with an opt-in bench test (`tests/h753_net.rs`,
       COXSWAIN_H753_PROBE=1 and COXSWAIN_H753_ETH=1) for UDP both ways and
-      ping against a host port on 10.10.20.1/24. No zenoh yet.
+      ping against a host port on 10.10.20.1/24. zenoh on trial in pure
+      Rust (zenoh-nostd, pinned git rev) rather than zenoh-pico: a session
+      over TCP to a host peer, pub and sub both ways (`tests/h753_zenoh.rs`).
+      Open: adopt zenoh-nostd or not; a router (zenohd) in between; Keelson
+      payloads; reconnect.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and

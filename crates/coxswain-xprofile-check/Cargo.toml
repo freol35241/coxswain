@@ -16,3 +16,6 @@ publish = false
 # board's banks.
 coxswain-manifest = { path = "../coxswain-manifest", features = ["std"] }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
+# tests/h753_zenoh.rs: the host-side zenoh peer the board connects to. Same
+# version coxswain-hosted already uses, so no new crate enters the lock.
+zenoh = "1.10"
