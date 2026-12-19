@@ -18,6 +18,7 @@
 
 mod clock;
 mod pb;
+pub mod sntp;
 
 use core::fmt::Write as _;
 

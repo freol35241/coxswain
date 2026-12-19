@@ -12,8 +12,8 @@ pub use blob::{Bank, ReadError, Selection, manifest_hash, read, read_bank, read_
 pub use types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
     CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,
-    Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION,
-    SensorEntry, StationEntry,
+    KeelsonEntry, NetworkEntry, Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry,
+    RcEntry, SCHEMA_VERSION, SensorEntry, SocketV4, StationEntry,
 };
 
 #[cfg(feature = "std")]

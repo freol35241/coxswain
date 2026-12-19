@@ -294,9 +294,10 @@ this before freezing far-end firmware.
       byte for byte as the hosted adapter encodes them
       (coxswain-keelson-wire, tests/parity.rs), stamped by the node's wall
       clock (D-044), read on the board by the hosted Observer
-      (`tests/h753_keelson.rs`). Open: liveliness tokens (zenoh-nostd has
-      no API); the router endpoint, board address and NTP server as
-      manifest data, with the SNTP clock source.
+      (`tests/h753_keelson.rs`). The node's network and router as manifest
+      data, `[conn_node.network]` and `[keelson]` (D-045), and the SNTP
+      clock source (`tests/h753_network.rs`). Open: liveliness tokens
+      (zenoh-nostd has no API); GNSS time.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and

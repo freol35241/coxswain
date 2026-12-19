@@ -296,17 +296,29 @@ pub mod net {
         ETH => eth::InterruptHandler;
     });
 
-    /// The bench network: the board on a point-to-point link to the host's
-    /// second Ethernet port. Static, as a vessel's conn node will be: no
-    /// DHCP server is assumed on a boat's network.
+    /// The factory network (D-045), for a board whose manifest declares
+    /// none, or that has no manifest: the bench's point-to-point link to
+    /// the host's second Ethernet port. Static, as a vessel's conn node is:
+    /// no DHCP server is assumed on a boat's network.
     pub const BOARD: Ipv4Address = Ipv4Address::new(10, 10, 20, 2);
     pub const HOST: Ipv4Address = Ipv4Address::new(10, 10, 20, 1);
     pub const PREFIX_LEN: u8 = 24;
+    /// The factory router: zenohd on the bench host.
+    pub const ROUTER: &str = "tcp/10.10.20.1:7447";
 
-    pub fn config() -> embassy_net::Config {
+    /// The manifest's network, or the factory one.
+    pub fn config(network: Option<&coxswain_manifest::NetworkEntry>) -> embassy_net::Config {
+        let (address, prefix_len, gateway) = match network {
+            Some(n) => (
+                Ipv4Address::from(n.address),
+                n.prefix_len,
+                n.gateway.map(Ipv4Address::from),
+            ),
+            None => (BOARD, PREFIX_LEN, None),
+        };
         embassy_net::Config::ipv4_static(StaticConfigV4 {
-            address: Ipv4Cidr::new(BOARD, PREFIX_LEN),
-            gateway: None,
+            address: Ipv4Cidr::new(address, prefix_len),
+            gateway,
             dns_servers: Default::default(),
         })
     }

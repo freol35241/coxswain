@@ -6,7 +6,7 @@
 # ============================================================
 
 [manifest]
-schema_version = 12
+schema_version = 13
 vessel_id      = "se-rise-rudderboat-01"
 name           = "Rudderboat"
 revision       = 1

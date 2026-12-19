@@ -176,9 +176,10 @@ fn unhex32(text: &str) -> Option<[u8; 32]> {
 }
 
 /// Hermetic session: multicast scouting and gossip off, endpoints only from
-/// the flags. `--connect` selects client mode toward a router; `--listen`
+/// the flags and the manifest. A router to connect to, `--connect` or else
+/// `[keelson] connect` (D-045), selects client mode toward it; `--listen`
 /// opens a listener on this peer.
-fn open_session(args: &Args) -> Result<zenoh::Session, String> {
+fn open_session(args: &Args, manifest_connect: Option<&str>) -> Result<zenoh::Session, String> {
     let mut config = zenoh::Config::default();
     let mut set = |key: &str, value: &str| {
         config
@@ -187,7 +188,7 @@ fn open_session(args: &Args) -> Result<zenoh::Session, String> {
     };
     set("scouting/multicast/enabled", "false")?;
     set("scouting/gossip/enabled", "false")?;
-    if let Some(ep) = &args.connect {
+    if let Some(ep) = args.connect.as_deref().or(manifest_connect) {
         set("mode", "\"client\"")?;
         set("connect/endpoints", &format!("[\"{ep}\"]"))?;
     }
@@ -853,7 +854,7 @@ fn run() -> Result<(), String> {
     }
     // Opened before any bus is wired: a keelson bus rides this session too
     // (D-034). The Keelson adapter takes a clone further down.
-    let session = open_session(&args)?;
+    let session = open_session(&args, manifest.keelson.connect.as_ref().map(|c| c.as_str()))?;
 
     let boot = Instant::now();
     let now_ts = |boot: &Instant| Timestamp::from_nanos(boot.elapsed().as_nanos() as u64);
@@ -1406,7 +1407,7 @@ fn run() -> Result<(), String> {
     // Two interfaces (D-035), both always opened here: telemetry carries no
     // authority; the command server is the only path from above to
     // actuation.
-    let base_path = manifest.keelson_base_path.as_str();
+    let base_path = manifest.keelson.base_path.as_str();
     let telemetry = TelemetryPublisher::new(&session, base_path, manifest.vessel_id.as_str())
         .map_err(|e| format!("keelson telemetry: {e}"))?;
     let mut command = CommandServer::new(&session, base_path, manifest.vessel_id.as_str())

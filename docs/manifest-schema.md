@@ -1,12 +1,13 @@
-# Coxswain Vessel Manifest: Schema Draft v0.13
+# Coxswain Vessel Manifest: Schema Draft v0.14
 
 The manifest is the per-vessel statement of what exists, where it terminates, and what
 the estimator is licensed to trust. It is authored as TOML, validated and compiled
 host-side to a signed, CRC-protected binary blob (postcard), and written to an A/B flash
 region on the conn node during commissioning. The firmware treats it as pure data.
 
-Doc revision is v0.13. The wire-facing `manifest.schema_version` bumps 11 -> 12
-for seven optional `fossen_3dof` parameters, sway-yaw added mass and the
+Doc revision is v0.14. The wire-facing `manifest.schema_version` bumps 12 -> 13
+for the `[keelson]` section, which takes the base path from `[manifest]` and
+adds `connect`, and for `[conn_node.network]` (D-045). Version 12 added seven optional `fossen_3dof` parameters, sway-yaw added mass and the
 lift that grows with speed (D-042); absent, each is zero. Version 11 added
 `[[claimant]] caller` and `may_reset`, `[helm]`, and
 `[supervisor] stream_stale_ms` (D-041). Version 10 added
@@ -46,10 +47,8 @@ Design rules encoded in this schema:
 # ============================================================
 
 [manifest]
-schema_version = 12         # firmware refuses unknown major versions
+schema_version = 13         # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
-# keelson_base_path = "keelson"  # optional; the vessel's Keelson key prefix
-                                 # with vessel_id as the entity (D-038)
 name           = "Example"
 revision       = 7          # monotonically increasing per vessel
 author         = "freol"
@@ -64,6 +63,24 @@ date           = "2026-07-08"
 board          = "nucleo-h753zi"     # hardware profile, not necessarily fabricated hardware (D-016)
 watchdog_ms    = 250                 # hardware watchdog timeout
 self_sufficient = true               # declared, compiler-checked (D-034)
+
+# Optional (D-045): the board's own IP stack. Absent, a board answers at
+# its factory address, 10.10.20.2/24, and dials tcp/10.10.20.1:7447. Never
+# on board = "hosted", where the OS owns the network.
+# [conn_node.network]
+# address = "10.10.20.2/24"          # IPv4 literal and prefix (8 to 30)
+# gateway = "10.10.20.1"             # optional; on the subnet
+# ntp     = "10.10.20.1"             # optional SNTP server, a.b.c.d[:port];
+#                                    # absent, the wall clock stays unsynced (D-044)
+
+# ------------------------------------------------------------
+# Keelson adapter (D-045), optional, for every profile.
+# ------------------------------------------------------------
+# [keelson]
+# base_path = "keelson"              # the vessel's key prefix, with vessel_id
+#                                    # as the entity (D-038); the default
+# connect   = "tcp/10.10.20.1:7447"  # zenoh router; hosted's --connect wins.
+#                                    # Required with [conn_node.network]
 
 # ------------------------------------------------------------
 # Geometry: the body frame's named reference point (D-033). Descriptive
@@ -505,6 +522,16 @@ max_yaw_nm         = 60.0
   `[bus.keelson] entity`, and that entity must not be `manifest.vessel_id`
   (D-034). It claims no physical port, so several may share a placeholder
   `port`. A keelson effector's `[effector.output]` table is present and empty
+- `[keelson] base_path` is non-empty chunks separated by `/`, none starting
+  with `@` and none containing `*`, `$`, `?` or `#` (D-038). `connect` is a
+  zenoh endpoint `<protocol>/<address>` of at most 32 bytes
+- `[conn_node.network]` is refused on `board = "hosted"`. Its `address` is an
+  IPv4 literal with a prefix of 8 to 30, neither the subnet's network nor its
+  broadcast address; `gateway` is another host on that subnet. With it,
+  `[keelson] connect` is required and must be `tcp/<a.b.c.d>:<port>`: the
+  node has no resolver and dials over TCP. The router and the `ntp` server
+  (port 123 unless given) must be reachable: on the subnet, or anywhere
+  else with a gateway (D-045)
 - `[conn_node] self_sufficient` is required and must match the manifest
   exactly: `true` if and only if no `inner_loop` sensor and no effector sits on
   an external bus. A `keelson` bus is always external; an `nmea0183_udp` bus is

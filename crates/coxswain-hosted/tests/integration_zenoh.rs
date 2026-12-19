@@ -38,7 +38,7 @@ use zenoh::Wait;
 use zenoh::query::{ConsolidationMode, QueryTarget};
 
 /// Not Keelson's default, so every test here also checks that the manifest's
-/// `keelson_base_path` reaches the keys (D-038).
+/// `[keelson] base_path` reaches the keys (D-038).
 const BASE_PATH: &str = "cox_it/fleet";
 const VESSEL_ID: &str = "example-vessel-01";
 const CLAIMANT: ClaimantId = ClaimantId(7);
@@ -134,12 +134,7 @@ fn build_blob() -> (Vec<u8>, String) {
     let anchor = "enabled = true";
     assert!(EXAMPLE.contains(anchor), "geofence anchor moved");
     let source = EXAMPLE.replace(anchor, "enabled = false");
-    let id_line = "vessel_id      = \"example-vessel-01\"";
-    assert!(source.contains(id_line), "vessel_id anchor moved");
-    let source = source.replace(
-        id_line,
-        &format!("{id_line}\nkeelson_base_path = \"{BASE_PATH}\""),
-    );
+    let source = format!("{source}\n[keelson]\nbase_path = \"{BASE_PATH}\"\n");
     assert!(source.contains("conn_grant_default      = \"none\""));
     let source = source + station::STATION_TOML;
     let manifest = coxswain_manifest::compile(&source).expect("patched example compiles");

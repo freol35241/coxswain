@@ -28,12 +28,14 @@ use serde::{Deserialize, Serialize};
 /// the RC claimant moved to an optional `[rc.claimant]` (D-037). Bumped 9 -> 10
 /// for `[manifest] keelson_base_path` (D-038). Bumped 10 -> 11 for
 /// `[supervisor] stream_stale_ms`, `[[claimant]] caller` and `may_reset`, and
-/// `[helm]` (D-041). Otherwise the bump is forced
+/// `[helm]` (D-041). Bumped 12 -> 13 for the `[keelson]` section, which
+/// takes `keelson_base_path` from `[manifest]` as `base_path` and adds
+/// `connect`, and for `[conn_node.network]` (D-045). Otherwise the bump is forced
 /// by the authored shape so a v(n) reader
 /// rejects a v(n+1) manifest and vice versa. Deliberate: pre-release, so old
 /// readers simply reject new blobs and new readers reject old ones, no
 /// migration path needed.
-pub const SCHEMA_VERSION: u16 = 12;
+pub const SCHEMA_VERSION: u16 = 13;
 
 /// Fixed-capacity UTF-8 string, zero-padded. Exists so the blob needs no
 /// allocator; 32 bytes fits every identifier the schema doc uses.
@@ -369,6 +371,40 @@ pub struct ConnNodeEntry {
     /// The declared self-sufficiency promise (D-034), checked against the
     /// buses at compile time. Release builds refuse `false`.
     pub self_sufficient: bool,
+    /// The board's own IP stack (D-045). Absent: hosted, where the OS owns
+    /// the network, or a board at its factory address.
+    pub network: Option<NetworkEntry>,
+}
+
+/// An IPv4 address and port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketV4 {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+/// The conn node's IPv4 configuration (D-045). Literal addresses only: the
+/// node has no resolver. The compiler checks that the gateway is on the
+/// subnet and that every server is reachable: on it, or through a gateway.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkEntry {
+    pub address: [u8; 4],
+    pub prefix_len: u8,
+    pub gateway: Option<[u8; 4]>,
+    /// The SNTP server for the node's wall clock (D-044); absent, the clock
+    /// stays unsynced.
+    pub ntp: Option<SocketV4>,
+}
+
+/// The Keelson adapter (D-045), for every profile.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeelsonEntry {
+    /// With `vessel_id` as the entity, the vessel's key prefix (D-038).
+    pub base_path: FixedStr32,
+    /// The zenoh endpoint to connect to. Hosted takes it unless
+    /// `--connect` overrides it; a conn node with `network` dials it, and
+    /// the compiler has checked it is `tcp/<ipv4>:<port>` and reachable.
+    pub connect: Option<FixedStr32>,
 }
 
 /// A claimant that commands over Keelson, named by its `caller` (D-041). Its
@@ -394,9 +430,7 @@ pub struct HelmEntry {
 pub struct CompiledManifest {
     pub schema_version: u16,
     pub vessel_id: FixedStr32,
-    /// The Keelson base path; with `vessel_id` as the entity, the vessel's
-    /// key prefix (D-038).
-    pub keelson_base_path: FixedStr32,
+    pub keelson: KeelsonEntry,
     pub name: FixedStr32,
     /// Monotonically increasing per vessel.
     pub revision: u32,
