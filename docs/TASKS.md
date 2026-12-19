@@ -277,9 +277,14 @@ this before freezing far-end firmware.
       The `conn` binary runs the estimator and supervisor on the 100 ms tick
       with the manifest's watchdog timeout; safe mode (no manifest, or after
       a watchdog reset) starts with the conn unheld, covered on the board by
-      `tests/h753_conn.rs`. Open: what the supervisor runs on with no
-      manifest (today it does not run).
+      `tests/h753_conn.rs`. With no manifest the supervisor does not run:
+      it needs a VesselConfig, and inventing one is a safety decision
+      (kept that way on 2026-12-19).
 - [ ] zenoh-pico uplink for the Keelson adapter subset.
+      Started: Ethernet up (embassy-net over the on-board PHY, static
+      10.10.20.2/24), with an opt-in bench test (`tests/h753_net.rs`,
+      COXSWAIN_H753_PROBE=1 and COXSWAIN_H753_ETH=1) for UDP both ways and
+      ping against a host port on 10.10.20.1/24. No zenoh yet.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and
