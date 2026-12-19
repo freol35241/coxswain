@@ -445,7 +445,7 @@ pub mod uplink {
     };
 
     /// zenoh's batch size on this link, and the size of each TCP buffer.
-    pub const MTU: usize = 1024;
+    pub const MTU: usize = 2048;
 
     /// One TCP connection's buffers, in a static: a link borrows them for
     /// as long as it lives, and zenoh-nostd's session resources hold the

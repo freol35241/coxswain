@@ -25,6 +25,8 @@
 #   default features only, so no TOML or signing code reaches the firmware.
 # - coxswain-contract, coxswain-estimator, coxswain-supervisor: the conn
 #   loop the `conn` binary runs. Guidance joins when there are outputs.
+# - coxswain-keelson-wire: the Keelson telemetry the uplink publishes,
+#   encoded without a heap, and the wall clock that stamps it (D-044).
 # - embassy-stm32, embassy-executor, embassy-time: the H7 binding D-006 and
 #   D-012 name. "unstable-pac" exposes the register definitions, for the
 #   reset flags (RCC_RSR), which embassy has no driver for.
@@ -62,6 +64,7 @@ coxswain-contract = { path = "../coxswain-contract" }
 coxswain-estimator = { path = "../coxswain-estimator" }
 coxswain-manifest = { path = "../coxswain-manifest" }
 coxswain-supervisor = { path = "../coxswain-supervisor" }
+coxswain-keelson-wire = { path = "../coxswain-keelson-wire" }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any", "unstable-pac"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }

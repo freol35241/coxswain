@@ -1343,3 +1343,40 @@ calls itself early development, and is not on crates.io. So:
 Fallback: zenoh-pico stays the alternative if zenoh-nostd stalls or a gap
 blocks the Keelson subset. The application sees only the session API in
 `uplink`, so a switch is confined there.
+
+## D-044: The conn node's wall clock: GNSS over NTP over uptime, at the edge
+
+Status: accepted (2026-12-19). Applies to the H7 binding; the core and the
+hosted profile are unchanged.
+
+Keelson envelopes carry a wall-clock `enclosed_at`. The core never reads a
+wall clock (it runs on injected monotonic time), and on the hosted profile
+the OS clock stamps telemetry at the adapter, with chrony or gpsd keeping it
+right. The H7 has no OS to do that, so the conn node keeps its own wall
+clock, in the binding, read only where telemetry is stamped.
+
+- **One offset, best source wins.** Wall time is monotonic time plus one
+  offset, set by the best source heard: GNSS over NTP over none. A fresh
+  offset is replaced only by a source at least as good; once stale (15
+  minutes without a sync), any synced source may replace it.
+- **Holdover, never fallback.** A stale offset is kept. The crystal drifts
+  seconds a day; dropping back to unsynced time would jump decades.
+- **Before the first sync: uptime from the epoch.** `enclosed_at` is the
+  time since boot counted from 1970-01-01, which no reader takes for a real
+  date.
+- **Said in telemetry.** The node's `entity_health` carries a `conn_node`
+  source whose `clock` subject names the source (`gnss`, `ntp`,
+  `unsynced`, with ` holdover` when stale); unsynced is degraded.
+- **Not configurable in order.** The priority is better over worse. What is
+  configurable is whether there is an NTP server and where: manifest data,
+  next to the router endpoint (not yet).
+
+Sources so far: none (unsynced only). NTP comes with the network settings
+in the manifest; GNSS with the sensor drivers.
+
+The same change puts Keelson on the conn node (coxswain-keelson-wire): the
+hosted vessel's `entity_health`, `conn_state` and `manifest`, byte for byte
+as coxswain-keelson encodes them (tests/parity.rs), without a heap or a
+protobuf runtime. **Known gap:** no liveliness tokens (Keelson 0.6 §5.1,
+§5.2), since zenoh-nostd cannot declare them yet. Subscribers by key get
+everything; discovery by liveliness does not see the node.
