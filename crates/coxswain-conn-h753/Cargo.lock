@@ -199,6 +199,7 @@ dependencies = [
  "cortex-m-semihosting",
  "coxswain-contract",
  "coxswain-estimator",
+ "coxswain-keelson-wire",
  "coxswain-manifest",
  "coxswain-supervisor",
  "coxswain-xprofile-scenario",
@@ -245,6 +246,14 @@ dependencies = [
  "coxswain-contract",
  "coxswain-model",
  "libm",
+]
+
+[[package]]
+name = "coxswain-keelson-wire"
+version = "0.1.0"
+dependencies = [
+ "coxswain-contract",
+ "coxswain-supervisor",
 ]
 
 [[package]]

@@ -65,4 +65,5 @@ jobs:
           -p coxswain-crsf
           -p coxswain-n2k
           -p coxswain-drivers
+          -p coxswain-keelson-wire
           --features coxswain-contract/serde

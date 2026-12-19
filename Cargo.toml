@@ -15,6 +15,7 @@ members = [
     "crates/coxswain-drivers",
     "crates/coxswain-sim",
     "crates/coxswain-keelson",
+    "crates/coxswain-keelson-wire",
     "crates/coxswain-hosted",
     "crates/coxswain-replay",
     "crates/coxswain-xprofile-scenario",

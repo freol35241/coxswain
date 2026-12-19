@@ -3,7 +3,7 @@
 //! `conn`, D-043).
 //!
 //! zenohd runs on the host's end of the bench link, and this test
-//! subscribes to the board's status through it. Mid-run the router is
+//! subscribes to the board's Keelson `conn_state` through it. Mid-run the router is
 //! killed and, a few seconds later, restarted: the board must notice, keep
 //! ticking throughout, reconnect, and resume publishing. Checked on the
 //! board's side: every report tick present, the worst tick lateness small,
@@ -19,10 +19,11 @@ use common::{
 };
 
 use std::time::{Duration, Instant};
-use zenoh::Wait;
 
-/// conn's `STATUS_KEY`.
-const STATUS_KEY: &str = "coxswain/h753/status";
+use coxswain_keelson::keys::{self, COXSWAIN, subject};
+use coxswain_keelson::proto::core as kcore;
+use prost::Message;
+use zenoh::Wait;
 /// 40 s of ticks: enough for flashing to finish, one outage, and the
 /// reconnect, with the board still running when the test is done with it.
 const EXIT_AFTER_TICKS: u32 = 400;
@@ -35,29 +36,22 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A tick that starts this late has been held up by something.
 const TICK_LATE_MAX_US: u64 = 1_000;
 
-/// The tick a status payload reports: `tick=<n> mode=..`.
-fn status_tick(payload: &[u8]) -> u32 {
-    let text = std::str::from_utf8(payload).expect("status is text");
-    text.strip_prefix("tick=")
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .unwrap_or_else(|| panic!("unexpected status {text:?}"))
-}
-
-fn next_status(
+/// The next `conn_state`'s envelope stamp, in seconds. Unsynced on the
+/// bench (D-044), so it is the board's uptime: later samples, later stamps.
+fn next_stamp(
     sub: &zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>,
     timeout: Duration,
     what: &str,
-) -> (u32, String) {
+) -> i64 {
     let sample = sub
         .recv_timeout(timeout)
         .expect("subscriber closed")
-        .unwrap_or_else(|| panic!("no status from the board {what}"));
-    let payload = sample.payload().to_bytes();
-    (
-        status_tick(&payload),
-        String::from_utf8_lossy(&payload).into_owned(),
-    )
+        .unwrap_or_else(|| panic!("no conn_state from the board {what}"));
+    kcore::Envelope::decode(sample.payload().to_bytes().as_ref())
+        .ok()
+        .and_then(|e| e.enclosed_at)
+        .unwrap_or_else(|| panic!("conn_state {what} is not a stamped envelope"))
+        .seconds
 }
 
 #[test]
@@ -77,15 +71,19 @@ fn uplink_survives_a_router_restart_without_delaying_ticks() {
         )],
     );
 
+    let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
+    let key = keys::pubsub_key(
+        manifest.keelson_base_path.as_str(),
+        manifest.vessel_id.as_str(),
+        subject::CONN_STATE,
+        COXSWAIN,
+    );
+
     let (zenohd, client) = Zenohd::start(ENDPOINT);
-    let sub = client.declare_subscriber(STATUS_KEY).wait().unwrap();
+    let sub = client.declare_subscriber(&key).wait().unwrap();
     let board_run = std::thread::spawn(move || run_on_h753(&elf));
 
-    let (before, first) = next_status(&sub, FIRST_STATUS_TIMEOUT, "before the outage");
-    assert!(
-        first.contains(" mode=normal conn="),
-        "status without a supervisor: {first:?}"
-    );
+    let before = next_stamp(&sub, FIRST_STATUS_TIMEOUT, "before the outage");
 
     drop(sub);
     let _ = client.close().wait();
@@ -94,13 +92,14 @@ fn uplink_survives_a_router_restart_without_delaying_ticks() {
     std::thread::sleep(OUTAGE);
 
     let (_zenohd, client) = Zenohd::start(ENDPOINT);
-    let sub = client.declare_subscriber(STATUS_KEY).wait().unwrap();
-    let (after, _) = next_status(&sub, RECONNECT_TIMEOUT, "after zenohd restarted");
+    let sub = client.declare_subscriber(&key).wait().unwrap();
+    let after = next_stamp(&sub, RECONNECT_TIMEOUT, "after zenohd restarted");
     eprintln!(
-        "h753_uplink: status tick {before} before the outage, {after} {:?} after it began",
+        "h753_uplink: conn_state stamped {before} s before the outage, {after} s {:?} after it \
+         began",
         outage_started.elapsed()
     );
-    assert!(after > before, "tick went from {before} to {after}");
+    assert!(after > before, "stamp went from {before} s to {after} s");
 
     let (status, raw) = board_run.join().unwrap();
     assert!(

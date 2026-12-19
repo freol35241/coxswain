@@ -1,0 +1,350 @@
+//! Keelson on the conn node: the few messages the H7 publishes, encoded
+//! without a heap or a protobuf runtime, and the wall clock that stamps them
+//! (D-044).
+//!
+//! The hosted adapter (coxswain-keelson, prost) is the reference: for the
+//! same inputs this crate produces the same bytes (tests/parity.rs), so a
+//! reader cannot tell which profile published. What it publishes, all under
+//! the `coxswain` source like the hosted vessel:
+//!
+//! - `entity_health`: the hosted sources (estimator, supervisor) plus a
+//!   `conn_node` source with the clock and the boot mode.
+//! - `conn_state`: `coxswain.ConnStateMsg`.
+//! - `manifest`: `coxswain.ManifestInfo`.
+//!
+//! Every message goes out sealed in a `core.Envelope` stamped by
+//! [`WallClock`].
+#![no_std]
+
+mod clock;
+mod pb;
+
+use core::fmt::Write as _;
+
+use coxswain_contract::{ArmingState, ConnState, EstimatorHealth, HealthLevel};
+use coxswain_supervisor::{Directive, FailsafeCause};
+
+pub use clock::{ClockSource, ClockStatus, WallClock, WallTime};
+pub use pb::{Overflow, Writer};
+
+/// Subjects, as coxswain-keelson's `keys::subject` names them.
+pub mod subject {
+    pub const ENTITY_HEALTH: &str = "entity_health";
+    pub const CONN_STATE: &str = "conn_state";
+    pub const MANIFEST: &str = "manifest";
+}
+
+/// The source id the vessel publishes its own telemetry under.
+pub const COXSWAIN: &str = "coxswain";
+
+/// A fixed-capacity string, for keys and check details.
+pub struct Text<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Text<N> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only whole &strs are ever copied in, so this is valid UTF-8.
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for Text<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> core::fmt::Write for Text<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        if self.len + s.len() > N {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
+    }
+}
+
+/// Keelson 0.6's pub/sub key, as coxswain-keelson's `keys::pubsub_key`:
+/// `{base_path}/@v0/{entity_id}/pubsub/{subject}/{source_id}`. Err if it
+/// does not fit in `N`.
+pub fn pubsub_key<const N: usize>(
+    base_path: &str,
+    entity_id: &str,
+    subject: &str,
+    source_id: &str,
+) -> Result<Text<N>, Overflow> {
+    let mut key = Text::new();
+    write!(
+        key,
+        "{base_path}/@v0/{entity_id}/pubsub/{subject}/{source_id}"
+    )
+    .map_err(|_| Overflow)?;
+    Ok(key)
+}
+
+/// `core.Envelope { enclosed_at, payload }` around whatever `payload`
+/// writes. Returns the encoded length.
+pub fn seal(
+    out: &mut [u8],
+    enclosed_at: WallTime,
+    payload: impl FnOnce(&mut Writer<'_>) -> Result<(), Overflow>,
+) -> Result<usize, Overflow> {
+    let mut w = Writer::new(out);
+    w.message(1, |w| timestamp(w, enclosed_at))?;
+    w.bytes_with(2, payload)?;
+    Ok(w.len())
+}
+
+fn timestamp(w: &mut Writer<'_>, t: WallTime) -> Result<(), Overflow> {
+    w.int64(1, t.seconds)?;
+    w.int32(2, t.nanos)
+}
+
+// keelson.HealthLevel
+const HEALTH_CRITICAL: i32 = 2;
+const HEALTH_DEGRADED: i32 = 3;
+const HEALTH_NOMINAL: i32 = 4;
+
+fn health_level(level: HealthLevel) -> i32 {
+    match level {
+        HealthLevel::Nominal => HEALTH_NOMINAL,
+        HealthLevel::Degraded => HEALTH_DEGRADED,
+        HealthLevel::Fault => HEALTH_CRITICAL,
+    }
+}
+
+fn nominal_unless(degraded: bool) -> i32 {
+    if degraded {
+        HEALTH_DEGRADED
+    } else {
+        HEALTH_NOMINAL
+    }
+}
+
+fn failsafe_detail(f: Option<FailsafeCause>) -> &'static str {
+    match f {
+        None => "none",
+        Some(FailsafeCause::Stop) => "stop",
+        Some(FailsafeCause::CriticalVoltage) => "critical_voltage",
+        Some(FailsafeCause::PositionDegraded) => "position_degraded",
+        Some(FailsafeCause::GeofenceBreach) => "geofence_breach",
+        Some(FailsafeCause::ClaimantLost) => "claimant_lost",
+    }
+}
+
+/// `keelson.CheckResult`.
+fn check(
+    w: &mut Writer<'_>,
+    field: u32,
+    name: &str,
+    level: i32,
+    detail: core::fmt::Arguments<'_>,
+) -> Result<(), Overflow> {
+    w.message(field, |w| {
+        w.string(1, name)?;
+        w.enumeration(2, level)?;
+        w.string_fmt(3, detail)
+    })
+}
+
+/// `keelson.SubjectHealth` with no measured rate, its checks written by
+/// `checks` (field 4).
+fn subject_health(
+    w: &mut Writer<'_>,
+    name: &str,
+    level: i32,
+    checks: impl FnOnce(&mut Writer<'_>) -> Result<(), Overflow>,
+) -> Result<(), Overflow> {
+    w.message(3, |w| {
+        w.string(1, name)?;
+        w.enumeration(2, level)?;
+        checks(w)
+    })
+}
+
+/// The estimator's subjects, as coxswain-keelson's `subject_health`.
+fn estimator_subject(
+    w: &mut Writer<'_>,
+    name: &str,
+    stale: bool,
+    value: Option<(&str, f64)>,
+) -> Result<(), Overflow> {
+    let level = nominal_unless(stale);
+    subject_health(w, name, level, |w| match value {
+        Some((check_name, v)) => check(w, 4, check_name, level, format_args!("{v:.3}")),
+        None => Ok(()),
+    })
+}
+
+/// What the conn node adds to `entity_health`, under its own source.
+#[derive(Copy, Clone, Debug)]
+pub struct ConnNodeHealth<'a> {
+    pub clock: ClockStatus,
+    /// The boot mode, as the firmware names it ("normal", "safe
+    /// reason=...").
+    pub mode: &'a str,
+    pub safe_mode: bool,
+}
+
+/// `keelson.EntityHealth`: the hosted vessel's estimator and supervisor
+/// sources, exactly as coxswain-keelson's `health_message` builds them for
+/// a vessel with no Cyphal actuation and no keelson bus, then the
+/// `conn_node` source.
+pub fn entity_health(
+    w: &mut Writer<'_>,
+    t: WallTime,
+    h: &EstimatorHealth,
+    d: &Directive,
+    node: &ConnNodeHealth<'_>,
+) -> Result<(), Overflow> {
+    w.message(1, |w| timestamp(w, t))?;
+    w.enumeration(2, health_level(h.level))?;
+
+    // estimator
+    w.message(4, |w| {
+        w.string(1, "estimator")?;
+        w.enumeration(2, health_level(h.level))?;
+        estimator_subject(
+            w,
+            "gnss",
+            h.gnss_stale,
+            Some(("position_std_m", h.position_std_m)),
+        )?;
+        estimator_subject(
+            w,
+            "heading",
+            h.heading_stale,
+            Some(("heading_std_rad", h.heading_std_rad)),
+        )?;
+        estimator_subject(w, "yaw_rate", h.yaw_rate_stale, None)
+    })?;
+
+    // supervisor
+    let stopped = d.failsafe == Some(FailsafeCause::Stop);
+    w.message(4, |w| {
+        w.string(1, "supervisor")?;
+        w.enumeration(2, HEALTH_NOMINAL)?;
+        subject_health(w, "conn", HEALTH_NOMINAL, |w| {
+            match d.conn {
+                ConnState::Unheld => check(w, 4, "conn", HEALTH_NOMINAL, format_args!("unheld"))?,
+                ConnState::Held(id) => check(
+                    w,
+                    4,
+                    "conn",
+                    HEALTH_NOMINAL,
+                    format_args!("held by claimant {}", id.0),
+                )?,
+            }
+            let arming = match d.arming {
+                ArmingState::Armed => "armed",
+                ArmingState::Disarmed => "disarmed",
+            };
+            check(w, 4, "arming", HEALTH_NOMINAL, format_args!("{arming}"))?;
+            check(
+                w,
+                4,
+                "failsafe",
+                nominal_unless(d.failsafe.is_some()),
+                format_args!("{}", failsafe_detail(d.failsafe)),
+            )
+        })?;
+        subject_health(w, "power", nominal_unless(d.low_voltage), |w| {
+            check(
+                w,
+                4,
+                "low_voltage",
+                nominal_unless(d.low_voltage),
+                format_args!("{}", if d.low_voltage { "low" } else { "nominal" }),
+            )?;
+            check(
+                w,
+                4,
+                "power_stale",
+                nominal_unless(d.power_stale),
+                format_args!("{}", if d.power_stale { "stale" } else { "fresh" }),
+            )
+        })?;
+        subject_health(w, "stop", nominal_unless(stopped || d.stop_silent), |w| {
+            check(
+                w,
+                4,
+                "stop",
+                nominal_unless(stopped),
+                format_args!("{}", if stopped { "engaged" } else { "released" }),
+            )?;
+            check(
+                w,
+                4,
+                "stop_source",
+                nominal_unless(d.stop_silent),
+                format_args!("{}", if d.stop_silent { "silent" } else { "heard" }),
+            )
+        })
+    })?;
+
+    conn_node_source(w, node)
+}
+
+/// The `conn_node` source: where the timestamps come from (D-044), and the
+/// boot mode. An unsynced clock and safe mode are both degraded: neither
+/// stops the vessel, and both are worth a reader's attention.
+fn conn_node_source(w: &mut Writer<'_>, node: &ConnNodeHealth<'_>) -> Result<(), Overflow> {
+    let clock_level = nominal_unless(node.clock.source == ClockSource::Unsynced);
+    let mode_level = nominal_unless(node.safe_mode);
+    w.message(4, |w| {
+        w.string(1, "conn_node")?;
+        w.enumeration(2, clock_level.min(mode_level))?;
+        subject_health(w, "clock", clock_level, |w| {
+            let holdover = if node.clock.holdover { " holdover" } else { "" };
+            check(
+                w,
+                4,
+                "source",
+                clock_level,
+                format_args!("{}{holdover}", node.clock.source.name()),
+            )
+        })?;
+        subject_health(w, "mode", mode_level, |w| {
+            check(w, 4, "mode", mode_level, format_args!("{}", node.mode))
+        })
+    })
+}
+
+/// `coxswain.ConnStateMsg`.
+pub fn conn_state(
+    w: &mut Writer<'_>,
+    conn: ConnState,
+    arming: ArmingState,
+) -> Result<(), Overflow> {
+    let (held, holder) = match conn {
+        ConnState::Unheld => (false, 0),
+        ConnState::Held(id) => (true, u32::from(id.0)),
+    };
+    w.bool(1, held)?;
+    w.uint(2, u64::from(holder))?;
+    w.bool(3, arming == ArmingState::Armed)
+}
+
+/// `coxswain.ManifestInfo`. The conn node's measurements always come from
+/// its buses: there is no simulator on the H7.
+pub fn manifest_info(
+    w: &mut Writer<'_>,
+    sha256: &[u8; 32],
+    revision: u32,
+    self_sufficient: bool,
+) -> Result<(), Overflow> {
+    w.bytes(1, sha256)?;
+    w.uint(2, u64::from(revision))?;
+    w.bool(3, self_sufficient)?;
+    w.string(4, "buses")
+}

@@ -443,177 +443,7 @@ impl TelemetryPublisher {
         flags: SupervisorHealth,
         io: IoHealth<'_>,
     ) -> Result<(), Error> {
-        let IoHealth {
-            actuation,
-            std_sources,
-        } = io;
-        let SupervisorHealth {
-            low_voltage,
-            power_stale,
-            failsafe,
-            stop_silent,
-        } = flags;
-        let stopped = failsafe == pb::Failsafe::Stop;
-        let estimator = keelson::SourceHealth {
-            name: "estimator".to_string(),
-            level: health_level(h.level) as i32,
-            subjects: vec![
-                subject_health(
-                    "gnss",
-                    h.gnss_stale,
-                    Some(("position_std_m", h.position_std_m)),
-                ),
-                subject_health(
-                    "heading",
-                    h.heading_stale,
-                    Some(("heading_std_rad", h.heading_std_rad)),
-                ),
-                subject_health("yaw_rate", h.yaw_rate_stale, None),
-            ],
-        };
-        let conn_detail = match *conn {
-            ConnState::Unheld => "unheld".to_string(),
-            ConnState::Held(id) => format!("held by claimant {}", id.0),
-        };
-        let arming_detail = match arming {
-            ArmingState::Armed => "armed",
-            ArmingState::Disarmed => "disarmed",
-        };
-        let nominal = keelson::HealthLevel::HealthNominal as i32;
-        let degraded = keelson::HealthLevel::HealthDegraded as i32;
-        let power_subject = keelson::SubjectHealth {
-            name: "power".to_string(),
-            level: if low_voltage { degraded } else { nominal },
-            measured_publication_rate_hz: 0.0,
-            checks: vec![
-                keelson::CheckResult {
-                    name: "low_voltage".to_string(),
-                    level: if low_voltage { degraded } else { nominal },
-                    detail: if low_voltage { "low" } else { "nominal" }.to_string(),
-                },
-                keelson::CheckResult {
-                    name: "power_stale".to_string(),
-                    level: if power_stale { degraded } else { nominal },
-                    detail: if power_stale { "stale" } else { "fresh" }.to_string(),
-                },
-            ],
-        };
-        let stop_level = if stopped || stop_silent {
-            degraded
-        } else {
-            nominal
-        };
-        let stop_subject = keelson::SubjectHealth {
-            name: "stop".to_string(),
-            level: stop_level,
-            measured_publication_rate_hz: 0.0,
-            checks: vec![
-                keelson::CheckResult {
-                    name: "stop".to_string(),
-                    level: if stopped { degraded } else { nominal },
-                    detail: if stopped { "engaged" } else { "released" }.to_string(),
-                },
-                keelson::CheckResult {
-                    name: "stop_source".to_string(),
-                    level: if stop_silent { degraded } else { nominal },
-                    detail: if stop_silent { "silent" } else { "heard" }.to_string(),
-                },
-            ],
-        };
-        let supervisor = keelson::SourceHealth {
-            name: "supervisor".to_string(),
-            level: nominal,
-            subjects: vec![
-                keelson::SubjectHealth {
-                    name: "conn".to_string(),
-                    level: nominal,
-                    measured_publication_rate_hz: 0.0,
-                    checks: vec![
-                        keelson::CheckResult {
-                            name: "conn".to_string(),
-                            level: nominal,
-                            detail: conn_detail,
-                        },
-                        keelson::CheckResult {
-                            name: "arming".to_string(),
-                            level: nominal,
-                            detail: arming_detail.to_string(),
-                        },
-                        keelson::CheckResult {
-                            name: "failsafe".to_string(),
-                            level: if failsafe == pb::Failsafe::None {
-                                nominal
-                            } else {
-                                degraded
-                            },
-                            detail: failsafe_detail(failsafe).to_string(),
-                        },
-                    ],
-                },
-                power_subject,
-                stop_subject,
-            ],
-        };
-        let mut sources = vec![estimator, supervisor];
-        if !actuation.is_empty() {
-            let level_of = |diverged: bool| {
-                let level = if diverged {
-                    keelson::HealthLevel::HealthDegraded
-                } else {
-                    keelson::HealthLevel::HealthNominal
-                };
-                level as i32
-            };
-            let subjects = actuation
-                .iter()
-                .map(|(name, diverged)| keelson::SubjectHealth {
-                    name: name.to_string(),
-                    level: level_of(*diverged),
-                    measured_publication_rate_hz: 0.0,
-                    checks: vec![keelson::CheckResult {
-                        name: "command_then_report".to_string(),
-                        level: level_of(*diverged),
-                        detail: if *diverged { "diverged" } else { "nominal" }.to_string(),
-                    }],
-                })
-                .collect();
-            sources.push(keelson::SourceHealth {
-                name: "actuation".to_string(),
-                level: level_of(actuation.iter().any(|(_, d)| *d)),
-                subjects,
-            });
-        }
-        if !std_sources.is_empty() {
-            let nominal = keelson::HealthLevel::HealthNominal as i32;
-            let subjects = std_sources
-                .iter()
-                .map(|(label, source)| keelson::SubjectHealth {
-                    name: label.clone(),
-                    level: nominal,
-                    measured_publication_rate_hz: 0.0,
-                    checks: vec![keelson::CheckResult {
-                        name: "std".to_string(),
-                        level: nominal,
-                        detail: match source {
-                            StdSource::Measured => "measured",
-                            StdSource::Defaulted => "defaulted",
-                        }
-                        .to_string(),
-                    }],
-                })
-                .collect();
-            sources.push(keelson::SourceHealth {
-                name: "keelson_bus".to_string(),
-                level: nominal,
-                subjects,
-            });
-        }
-        let msg = keelson::EntityHealth {
-            timestamp: Some(wall_to_proto(t_wall)),
-            level: health_level(h.level) as i32,
-            rate_hz: 0.0,
-            sources,
-        };
+        let msg = health_message(t_wall, h, conn, arming, flags, io);
         self.put(subject::ENTITY_HEALTH, COXSWAIN, seal(t_wall, &msg))
     }
 
@@ -730,6 +560,190 @@ impl TelemetryPublisher {
             io_source: io_source.as_str().to_string(),
         };
         self.put(subject::MANIFEST, COXSWAIN, seal(t_wall, &msg))
+    }
+}
+
+/// The `entity_health` message [`TelemetryPublisher::publish_health`]
+/// publishes. Public so the conn node's no_std encoder
+/// (coxswain-keelson-wire) can be checked byte for byte against it.
+pub fn health_message(
+    t_wall: SystemTime,
+    h: &EstimatorHealth,
+    conn: &ConnState,
+    arming: ArmingState,
+    flags: SupervisorHealth,
+    io: IoHealth<'_>,
+) -> keelson::EntityHealth {
+    let IoHealth {
+        actuation,
+        std_sources,
+    } = io;
+    let SupervisorHealth {
+        low_voltage,
+        power_stale,
+        failsafe,
+        stop_silent,
+    } = flags;
+    let stopped = failsafe == pb::Failsafe::Stop;
+    let estimator = keelson::SourceHealth {
+        name: "estimator".to_string(),
+        level: health_level(h.level) as i32,
+        subjects: vec![
+            subject_health(
+                "gnss",
+                h.gnss_stale,
+                Some(("position_std_m", h.position_std_m)),
+            ),
+            subject_health(
+                "heading",
+                h.heading_stale,
+                Some(("heading_std_rad", h.heading_std_rad)),
+            ),
+            subject_health("yaw_rate", h.yaw_rate_stale, None),
+        ],
+    };
+    let conn_detail = match *conn {
+        ConnState::Unheld => "unheld".to_string(),
+        ConnState::Held(id) => format!("held by claimant {}", id.0),
+    };
+    let arming_detail = match arming {
+        ArmingState::Armed => "armed",
+        ArmingState::Disarmed => "disarmed",
+    };
+    let nominal = keelson::HealthLevel::HealthNominal as i32;
+    let degraded = keelson::HealthLevel::HealthDegraded as i32;
+    let power_subject = keelson::SubjectHealth {
+        name: "power".to_string(),
+        level: if low_voltage { degraded } else { nominal },
+        measured_publication_rate_hz: 0.0,
+        checks: vec![
+            keelson::CheckResult {
+                name: "low_voltage".to_string(),
+                level: if low_voltage { degraded } else { nominal },
+                detail: if low_voltage { "low" } else { "nominal" }.to_string(),
+            },
+            keelson::CheckResult {
+                name: "power_stale".to_string(),
+                level: if power_stale { degraded } else { nominal },
+                detail: if power_stale { "stale" } else { "fresh" }.to_string(),
+            },
+        ],
+    };
+    let stop_level = if stopped || stop_silent {
+        degraded
+    } else {
+        nominal
+    };
+    let stop_subject = keelson::SubjectHealth {
+        name: "stop".to_string(),
+        level: stop_level,
+        measured_publication_rate_hz: 0.0,
+        checks: vec![
+            keelson::CheckResult {
+                name: "stop".to_string(),
+                level: if stopped { degraded } else { nominal },
+                detail: if stopped { "engaged" } else { "released" }.to_string(),
+            },
+            keelson::CheckResult {
+                name: "stop_source".to_string(),
+                level: if stop_silent { degraded } else { nominal },
+                detail: if stop_silent { "silent" } else { "heard" }.to_string(),
+            },
+        ],
+    };
+    let supervisor = keelson::SourceHealth {
+        name: "supervisor".to_string(),
+        level: nominal,
+        subjects: vec![
+            keelson::SubjectHealth {
+                name: "conn".to_string(),
+                level: nominal,
+                measured_publication_rate_hz: 0.0,
+                checks: vec![
+                    keelson::CheckResult {
+                        name: "conn".to_string(),
+                        level: nominal,
+                        detail: conn_detail,
+                    },
+                    keelson::CheckResult {
+                        name: "arming".to_string(),
+                        level: nominal,
+                        detail: arming_detail.to_string(),
+                    },
+                    keelson::CheckResult {
+                        name: "failsafe".to_string(),
+                        level: if failsafe == pb::Failsafe::None {
+                            nominal
+                        } else {
+                            degraded
+                        },
+                        detail: failsafe_detail(failsafe).to_string(),
+                    },
+                ],
+            },
+            power_subject,
+            stop_subject,
+        ],
+    };
+    let mut sources = vec![estimator, supervisor];
+    if !actuation.is_empty() {
+        let level_of = |diverged: bool| {
+            let level = if diverged {
+                keelson::HealthLevel::HealthDegraded
+            } else {
+                keelson::HealthLevel::HealthNominal
+            };
+            level as i32
+        };
+        let subjects = actuation
+            .iter()
+            .map(|(name, diverged)| keelson::SubjectHealth {
+                name: name.to_string(),
+                level: level_of(*diverged),
+                measured_publication_rate_hz: 0.0,
+                checks: vec![keelson::CheckResult {
+                    name: "command_then_report".to_string(),
+                    level: level_of(*diverged),
+                    detail: if *diverged { "diverged" } else { "nominal" }.to_string(),
+                }],
+            })
+            .collect();
+        sources.push(keelson::SourceHealth {
+            name: "actuation".to_string(),
+            level: level_of(actuation.iter().any(|(_, d)| *d)),
+            subjects,
+        });
+    }
+    if !std_sources.is_empty() {
+        let nominal = keelson::HealthLevel::HealthNominal as i32;
+        let subjects = std_sources
+            .iter()
+            .map(|(label, source)| keelson::SubjectHealth {
+                name: label.clone(),
+                level: nominal,
+                measured_publication_rate_hz: 0.0,
+                checks: vec![keelson::CheckResult {
+                    name: "std".to_string(),
+                    level: nominal,
+                    detail: match source {
+                        StdSource::Measured => "measured",
+                        StdSource::Defaulted => "defaulted",
+                    }
+                    .to_string(),
+                }],
+            })
+            .collect();
+        sources.push(keelson::SourceHealth {
+            name: "keelson_bus".to_string(),
+            level: nominal,
+            subjects,
+        });
+    }
+    keelson::EntityHealth {
+        timestamp: Some(wall_to_proto(t_wall)),
+        level: health_level(h.level) as i32,
+        rate_hz: 0.0,
+        sources,
     }
 }
 

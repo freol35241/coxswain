@@ -9,9 +9,12 @@
 //! everything at thread level: the network stack and the zenoh uplink
 //! (D-043) can be slow, dead or reconnecting without delaying a tick. The
 //! loop hands the uplink its status through a `Signal`, which overwrites
-//! and never waits. The uplink connects to the bench router endpoint,
-//! publishes the status once a second, and on any failure drops the session
-//! and reconnects with backoff.
+//! and never waits. The uplink connects to the bench router endpoint and,
+//! once a second, publishes Keelson telemetry as a hosted vessel does
+//! (`entity_health`, `conn_state`, `manifest`, coxswain-keelson-wire),
+//! stamped by the node's wall clock (D-044). On any failure it drops the
+//! session and reconnects with backoff. With no manifest there is no vessel
+//! identity, so it publishes a text status instead.
 //!
 //! Safe mode (no valid manifest, or the last reset was the watchdog's)
 //! never grants the conn to autonomy (D-013). With no manifest there is no
@@ -50,6 +53,7 @@
 use core::fmt::Write as _;
 
 use cortex_m_semihosting::debug;
+use coxswain_keelson_wire::{self as keelson, WallClock};
 use defmt::println;
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_futures::select::select;
@@ -69,10 +73,12 @@ use coxswain_conn_h753::node::{self, Mode};
 use coxswain_conn_h753::reset::{self, Cause};
 use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
 use coxswain_conn_h753::{clocks, entropy, net, rtt, watchdog};
-use coxswain_contract::{ArmingState, ConnState, HealthLevel, PowerStatus, Timestamp};
+use coxswain_contract::{
+    ArmingState, ConnState, EstimatorHealth, HealthLevel, PowerStatus, Timestamp,
+};
 use coxswain_estimator::Estimator;
 use coxswain_manifest::{Bank, CompiledManifest, Selection};
-use coxswain_supervisor::{FailsafeCause, Supervisor};
+use coxswain_supervisor::{Directive, FailsafeCause, Supervisor};
 
 const TICK: Duration = Duration::from_millis(100);
 /// One status line a second, on RTT and on the uplink.
@@ -81,9 +87,11 @@ const REPORT_EVERY: u32 = 10;
 /// The bench router (net::HOST). Not yet manifest data: where the vessel's
 /// router is belongs in the manifest once the H7 joins a real network.
 const UPLINK_ENDPOINT: &str = "tcp/10.10.20.1:7447";
-/// Not yet a Keelson subject: an interim text status, until the conn loop
-/// has Keelson payloads to publish.
+/// With no manifest there is no vessel identity to publish Keelson under:
+/// an uncommissioned board says only this text status, here.
 const STATUS_KEY: &str = "coxswain/h753/status";
+/// Room for the largest sealed message (entity_health, ~700 bytes).
+const PAYLOAD_MAX: usize = 1536;
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
@@ -104,8 +112,19 @@ static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
 struct Status {
     tick: u32,
     mode: Mode,
-    /// None with no manifest: no supervisor.
-    directive: Option<(ConnState, ArmingState, HealthLevel, Option<FailsafeCause>)>,
+    /// The tick's estimator health and supervisor directive; None with no
+    /// manifest, where no supervisor runs.
+    supervision: Option<(EstimatorHealth, Directive)>,
+}
+
+/// Who the node publishes as: from the manifest, for the node's life.
+#[derive(Clone, Copy)]
+struct Identity {
+    base_path: &'static str,
+    entity_id: &'static str,
+    hash: [u8; 32],
+    revision: u32,
+    self_sufficient: bool,
 }
 
 const EXIT_AFTER_TICKS: Option<u32> = parse(option_env!("COXSWAIN_CONN_EXIT_AFTER_TICKS"));
@@ -205,6 +224,18 @@ async fn main(spawner: Spawner) {
     let mode = node::mode(cause, &selection);
     println!("MODE {=str}", mode.name());
 
+    let manifest: &'static Option<CompiledManifest> = manifest;
+    let identity = match (selection, manifest.as_ref()) {
+        (Selection::Active { hash, .. }, Some(m)) => Some(Identity {
+            base_path: m.keelson_base_path.as_str(),
+            entity_id: m.vessel_id.as_str(),
+            hash,
+            revision: m.revision,
+            self_sufficient: m.conn_node.self_sufficient,
+        }),
+        _ => None,
+    };
+
     // The network comes up before the watchdog starts: bringing the MAC
     // and PHY up takes longer than the shortest watchdog a manifest may
     // set. Both network tasks run at thread level, below the control loop.
@@ -225,7 +256,7 @@ async fn main(spawner: Spawner) {
     let resources = cortex_m::singleton!(: StackResources<3> = StackResources::new()).unwrap();
     let (stack, runner) = embassy_net::new(device, net::config(), resources, net::seed());
     spawner.spawn(net_task(runner).unwrap());
-    spawner.spawn(uplink_task(stack).unwrap());
+    spawner.spawn(uplink_task(stack, identity, mode).unwrap());
 
     let timeout_ms = manifest
         .as_ref()
@@ -267,7 +298,7 @@ async fn control(
         late_max = late_max.max(Instant::now().saturating_duration_since(scheduled));
         let t = now();
 
-        let mut directive = None;
+        let mut supervision = None;
         if let Some((estimator, supervisor)) = services.as_mut() {
             let health = estimator.health(t);
             let state = estimator.state(t);
@@ -285,21 +316,21 @@ async fn control(
                     "safe mode granted the conn to autonomy"
                 );
             }
-            directive = Some((d.conn, d.arming, health.level, d.failsafe));
+            supervision = Some((health, d));
         }
 
         if tick.is_multiple_of(REPORT_EVERY) {
-            match directive {
-                Some((conn, arming, level, failsafe)) => {
-                    let (conn, holder) = conn_name(conn);
+            match &supervision {
+                Some((health, d)) => {
+                    let (conn, holder) = conn_name(d.conn);
                     println!(
                         "TICK {=u32} conn={=str}:{=u16} arming={=str} level={=str} failsafe={=str}",
                         tick,
                         conn,
                         holder,
-                        arming_name(arming),
-                        level_name(level),
-                        failsafe_name(failsafe),
+                        arming_name(d.arming),
+                        level_name(health.level),
+                        failsafe_name(d.failsafe),
                     );
                 }
                 None => println!("TICK {=u32} supervisor=none", tick),
@@ -307,7 +338,7 @@ async fn control(
             STATUS.signal(Status {
                 tick,
                 mode,
-                directive,
+                supervision,
             });
         }
 
@@ -329,11 +360,13 @@ async fn control(
 
 /// Keeps one zenoh session open to the router, publishing each status the
 /// control loop signals; on any failure, drops it and reconnects with
-/// backoff. Runs at thread level: nothing here can delay a tick.
+/// backoff. Runs at thread level: nothing here can delay a tick. The wall
+/// clock lives here, its only reader (D-044).
 #[embassy_executor::task]
-async fn uplink_task(stack: Stack<'static>) -> ! {
+async fn uplink_task(stack: Stack<'static>, identity: Option<Identity>, mode: Mode) -> ! {
     stack.wait_config_up().await;
     let config = Config::new(TcpLinkManager::new(stack));
+    let clock = WallClock::new();
     let mut backoff = BACKOFF_MIN;
     loop {
         let endpoint = Endpoint::try_from(UPLINK_ENDPOINT).unwrap();
@@ -341,7 +374,12 @@ async fn uplink_task(stack: Stack<'static>) -> ! {
         if let Ok(session) = builder.connect(endpoint).await {
             println!("UPLINK up endpoint={=str}", UPLINK_ENDPOINT);
             backoff = BACKOFF_MIN;
-            select(session.run(), publish(&session)).await;
+            match &identity {
+                Some(id) => {
+                    select(session.run(), publish_keelson(&session, id, mode, &clock)).await
+                }
+                None => select(session.run(), publish_text(&session)).await,
+            };
             println!("UPLINK down");
         }
         Timer::after(backoff).await;
@@ -349,8 +387,92 @@ async fn uplink_task(stack: Stack<'static>) -> ! {
     }
 }
 
-/// Publishes each status as it comes; returns when a put fails.
-async fn publish(session: &Session<'_, Config>) {
+/// The node's Keelson telemetry, once a second as the hosted vessel's:
+/// `entity_health`, `conn_state` and `manifest`, under the `coxswain`
+/// source. Returns when a put fails. No liveliness tokens yet: zenoh-nostd
+/// cannot declare them (D-044).
+async fn publish_keelson(
+    session: &Session<'_, Config>,
+    id: &Identity,
+    mode: Mode,
+    clock: &WallClock,
+) {
+    let key = |subject| {
+        keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::COXSWAIN)
+    };
+    let (Ok(health_key), Ok(conn_key), Ok(manifest_key)) = (
+        key(keelson::subject::ENTITY_HEALTH),
+        key(keelson::subject::CONN_STATE),
+        key(keelson::subject::MANIFEST),
+    ) else {
+        println!("UPLINK key too long");
+        return;
+    };
+    macro_rules! declare {
+        ($key:expr) => {{
+            let Ok(ke) = zenoh::keyexpr::new($key.as_str()) else {
+                println!("UPLINK invalid key");
+                return;
+            };
+            let Ok(publisher) = session.declare_publisher(ke).finish().await else {
+                return;
+            };
+            publisher
+        }};
+    }
+    let health_pub = declare!(health_key);
+    let conn_pub = declare!(conn_key);
+    let manifest_pub = declare!(manifest_key);
+
+    // A status from before this session is stale: wait for the next one.
+    STATUS.reset();
+    let mut buf = [0u8; PAYLOAD_MAX];
+    loop {
+        let status = STATUS.wait().await;
+        let Some((health, directive)) = status.supervision else {
+            continue;
+        };
+        let at = now();
+        let t = clock.now(at);
+        let node = keelson::ConnNodeHealth {
+            clock: clock.status(at),
+            mode: mode.name(),
+            safe_mode: mode != Mode::Normal,
+        };
+        // Seal each into the one buffer, then put it; a put that fails
+        // means the session is gone. A message too large for the buffer is
+        // a bug here, not a network fault: reported, and the rest still go.
+        macro_rules! send {
+            ($publisher:expr, $body:expr) => {
+                match keelson::seal(&mut buf, t, $body) {
+                    Ok(n) => {
+                        if $publisher.put(&buf[..n]).finish().await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => println!("UPLINK payload over {=usize} bytes", PAYLOAD_MAX),
+                }
+            };
+        }
+        send!(health_pub, |w| keelson::entity_health(
+            w, t, &health, &directive, &node
+        ));
+        send!(conn_pub, |w| keelson::conn_state(
+            w,
+            directive.conn,
+            directive.arming
+        ));
+        send!(manifest_pub, |w| keelson::manifest_info(
+            w,
+            &id.hash,
+            id.revision,
+            id.self_sufficient
+        ));
+    }
+}
+
+/// An uncommissioned board's text status. Returns when a put fails.
+async fn publish_text(session: &Session<'_, Config>) {
     let key = zenoh::keyexpr::new(STATUS_KEY).unwrap();
     let Ok(publisher) = session.declare_publisher(key).finish().await else {
         return;
@@ -371,17 +493,17 @@ async fn publish(session: &Session<'_, Config>) {
 /// or `tick=<n> mode=<..> supervisor=none`.
 fn status_line(out: &mut Line, s: &Status) {
     let _ = write!(out, "tick={} mode={}", s.tick, s.mode.name());
-    match s.directive {
-        Some((conn, arming, level, failsafe)) => {
-            let (conn, holder) = conn_name(conn);
+    match &s.supervision {
+        Some((health, d)) => {
+            let (conn, holder) = conn_name(d.conn);
             let _ = write!(
                 out,
                 " conn={}:{} arming={} level={} failsafe={}",
                 conn,
                 holder,
-                arming_name(arming),
-                level_name(level),
-                failsafe_name(failsafe),
+                arming_name(d.arming),
+                level_name(health.level),
+                failsafe_name(d.failsafe),
             );
         }
         None => {

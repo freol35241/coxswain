@@ -19,3 +19,8 @@ coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 # tests/h753_zenoh.rs: the host-side zenoh peer the board connects to. Same
 # version coxswain-hosted already uses, so no new crate enters the lock.
 zenoh = "1.10"
+# tests/h753_keelson.rs reads the board's Keelson telemetry with the hosted
+# adapter's own reader and protobuf types: the reference the board must
+# match.
+coxswain-keelson = { path = "../coxswain-keelson" }
+prost = "0.14"

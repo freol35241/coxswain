@@ -441,6 +441,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coxswain-keelson-wire"
+version = "0.1.0"
+dependencies = [
+ "coxswain-contract",
+ "coxswain-keelson",
+ "coxswain-supervisor",
+ "prost",
+ "prost-types",
+]
+
+[[package]]
 name = "coxswain-manifest"
 version = "0.1.0"
 dependencies = [
@@ -508,8 +519,10 @@ dependencies = [
 name = "coxswain-xprofile-check"
 version = "0.1.0"
 dependencies = [
+ "coxswain-keelson",
  "coxswain-manifest",
  "coxswain-xprofile-scenario",
+ "prost",
  "zenoh",
 ]
 
