@@ -472,7 +472,7 @@ pub mod uplink {
     type Buffers = (&'static mut [u8; MTU], &'static mut [u8; MTU]);
 
     /// One TCP connection's worth of buffers: the session opens one link,
-    /// and this trial does not reconnect.
+    /// and nothing reconnects yet.
     pub struct TcpLinkManager {
         stack: Stack<'static>,
         buffers: Cell<Option<Buffers>>,

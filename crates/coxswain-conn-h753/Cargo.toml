@@ -31,7 +31,7 @@
 #   driver, the one the embassy ecosystem pairs with it. IPv4, UDP, TCP
 #   (the zenoh link) and ICMP echo.
 # - zenoh-nostd: zenoh in pure Rust, no_std and no heap, from the zenoh
-#   project itself; on trial in place of zenoh-pico (C). Early (one
+#   project itself, in place of zenoh-pico (C) (D-043). Early (one
 #   release, 0.2.0), so pinned to a reviewed git rev. Its "defmt" feature
 #   does not build at that rev, so it is off.
 # - getrandom (custom backend): zenoh-nostd draws its session id through

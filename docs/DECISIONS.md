@@ -1308,3 +1308,38 @@ Amended after review:
   better, how it behaves near zero speed and in station keeping, where SOG's
   direction is ill-defined, and what it does to the Fossen feedforward, which
   is a surge term.
+
+## D-043: The conn node's zenoh is zenoh-nostd, not zenoh-pico
+
+Status: accepted. Trialled on the bench (diary 2026-12-19). Amends the Phase 8
+task, which named zenoh-pico.
+
+The H7 conn node reaches the vessel's zenoh network (the Keelson adapter
+subset, later logging) through **zenoh-nostd**, the zenoh project's own
+pure-Rust client: no_std, no heap, async on Embassy. Not zenoh-pico (C).
+
+Why: one language and one toolchain for the firmware (D-006), no C build step
+or FFI layer on the conn node, and memory safety on the code that parses
+network input. On the bench it worked first time over embassy-net and TCP,
+publishing and subscribing in both directions, straight to a host peer and
+through zenohd 1.10.1 (`tests/h753_zenoh.rs`), for 168 KB of flash and 14 KB of
+static RAM.
+
+The cost is maturity. zenoh-nostd dates from 2025-09, has one release (0.2.0),
+calls itself early development, and is not on crates.io. So:
+
+- **Pinned to a reviewed git rev** (crates/coxswain-conn-h753/Cargo.toml).
+  Moving the pin is a deliberate change with the bench test rerun.
+- **Our own platform layer** (src/lib.rs `uplink`, TCP only), not its
+  embassy crate, which pins an older embassy-net.
+- **Known upstream defects, worked around**: its "defmt" feature does not
+  build at the pinned rev (off), and embassy-time 0.5.2 breaks inference
+  inside it (held below 0.5.2). Both are to be reported upstream.
+- **Gaps that do not block today**: no Interest protocol (plain pub/sub
+  through a router works without it), no serial link, one link per session
+  with no scouting. The last means a router sits between the conn node and
+  the vessel's other zenoh users: peers do not forward for one another.
+
+Fallback: zenoh-pico stays the alternative if zenoh-nostd stalls or a gap
+blocks the Keelson subset. The application sees only the session API in
+`uplink`, so a switch is confined there.
