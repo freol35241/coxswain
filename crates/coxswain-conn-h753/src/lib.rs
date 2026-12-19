@@ -282,3 +282,121 @@ pub mod rtt {
         while unsafe { flags.read_volatile() } & MODE_MASK != MODE_BLOCK_IF_FULL {}
     }
 }
+
+/// Ethernet on the NUCLEO-H753ZI: the on-board LAN8742A PHY over RMII.
+pub mod net {
+    use core::mem::MaybeUninit;
+
+    use embassy_net::{Ipv4Address, Ipv4Cidr, StaticConfigV4};
+    use embassy_stm32::eth::{self, Ethernet, GenericPhy, PacketQueue, Sma};
+    use embassy_stm32::peripherals::{
+        ETH, ETH_SMA, PA1, PA2, PA7, PB13, PC1, PC4, PC5, PG11, PG13,
+    };
+    use embassy_stm32::{Peri, bind_interrupts};
+
+    bind_interrupts!(struct Irqs {
+        ETH => eth::InterruptHandler;
+    });
+
+    /// The bench network: the board on a point-to-point link to the host's
+    /// second Ethernet port. Static, as a vessel's conn node will be: no
+    /// DHCP server is assumed on a boat's network.
+    pub const BOARD: Ipv4Address = Ipv4Address::new(10, 10, 20, 2);
+    pub const HOST: Ipv4Address = Ipv4Address::new(10, 10, 20, 1);
+    pub const PREFIX_LEN: u8 = 24;
+
+    pub fn config() -> embassy_net::Config {
+        embassy_net::Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(BOARD, PREFIX_LEN),
+            gateway: None,
+            dns_servers: Default::default(),
+        })
+    }
+
+    pub type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
+
+    /// The Ethernet pins and peripherals, as the NUCLEO-H753ZI wires them.
+    pub struct Pins {
+        pub eth: Peri<'static, ETH>,
+        pub sma: Peri<'static, ETH_SMA>,
+        pub ref_clk: Peri<'static, PA1>,
+        pub mdio: Peri<'static, PA2>,
+        pub crs_dv: Peri<'static, PA7>,
+        pub mdc: Peri<'static, PC1>,
+        pub rx_d0: Peri<'static, PC4>,
+        pub rx_d1: Peri<'static, PC5>,
+        pub tx_en: Peri<'static, PG11>,
+        pub tx_d0: Peri<'static, PG13>,
+        pub tx_d1: Peri<'static, PB13>,
+    }
+
+    type Queue = PacketQueue<4, 4>;
+
+    /// DMA descriptors and buffers go at the start of AXI SRAM: the Ethernet
+    /// DMA cannot reach DTCM, where the linker puts everything else, and
+    /// memory.x leaves AXI SRAM out of every region, so nothing else is there.
+    const QUEUE_ADDR: usize = 0x2400_0000;
+    const AXI_SRAM_LEN: usize = 512 * 1024;
+    const _: () = assert!(size_of::<Queue>() <= AXI_SRAM_LEN);
+    const _: () = assert!(QUEUE_ADDR.is_multiple_of(align_of::<Queue>()));
+
+    /// Brings the MAC and PHY up. Call once: the packet queue is a single
+    /// static, and a second call panics.
+    pub fn device(pins: Pins) -> Device {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static TAKEN: AtomicBool = AtomicBool::new(false);
+        assert!(
+            !TAKEN.swap(true, Ordering::AcqRel),
+            "net::device called twice"
+        );
+        // SAFETY: AXI SRAM is always mapped and nothing else uses it (see
+        // QUEUE_ADDR); the flag above makes this the only reference, the
+        // asserts above that it fits and is aligned, and init zeroes it in
+        // place, which is a valid PacketQueue.
+        let queue: &'static mut Queue = unsafe {
+            let slot = &mut *(QUEUE_ADDR as *mut MaybeUninit<Queue>);
+            PacketQueue::init(slot);
+            slot.assume_init_mut()
+        };
+        Ethernet::new(
+            queue,
+            pins.eth,
+            Irqs,
+            pins.ref_clk,
+            pins.crs_dv,
+            pins.rx_d0,
+            pins.rx_d1,
+            pins.tx_d0,
+            pins.tx_d1,
+            pins.tx_en,
+            mac_address(),
+            pins.sma,
+            pins.mdio,
+            pins.mdc,
+        )
+    }
+
+    /// A locally administered unicast MAC (first octet 0x02) folded from
+    /// the chip's 96-bit unique id, so each board keeps one address across
+    /// boots without one being assigned.
+    pub fn mac_address() -> [u8; 6] {
+        let id = embassy_stm32::uid::uid();
+        let mut mac = [0x02, 0, 0, 0, 0, 0];
+        for (i, byte) in id.iter().enumerate() {
+            mac[1 + i % 5] ^= byte;
+        }
+        mac
+    }
+
+    /// The network stack's random seed (TCP sequence numbers, ephemeral
+    /// ports), from the unique id. Not secret: the network is trusted
+    /// (D-034). Distinct per board, which is what the seed is for.
+    pub fn seed() -> u64 {
+        let id = embassy_stm32::uid::uid();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in id {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+}

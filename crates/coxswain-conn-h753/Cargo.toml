@@ -14,6 +14,8 @@
 # - conn: the conn node itself. Boots (reset cause, manifest bank, mode),
 #   then runs the estimator and supervisor on the 100 ms tick and feeds the
 #   watchdog.
+# - net_check: Ethernet. Link up on the static bench address, UDP both ways
+#   with the host, and ping answered by the stack.
 #
 # Dependency justifications:
 # - coxswain-manifest: the no_std blob reader and bank selection (D-017),
@@ -23,6 +25,9 @@
 # - embassy-stm32, embassy-executor, embassy-time: the H7 binding D-006 and
 #   D-012 name. "unstable-pac" exposes the register definitions, for the
 #   reset flags (RCC_RSR), which embassy has no driver for.
+# - embassy-net: the TCP/IP stack (smoltcp) over embassy-stm32's Ethernet
+#   driver, the one the embassy ecosystem pairs with it; the base for the
+#   zenoh-pico uplink. IPv4, UDP and ICMP echo only, so far.
 # - cortex-m, cortex-m-rt: reset/vector runtime and the DWT cycle counter.
 # - cortex-m-semihosting: a clean exit code to `probe-rs run`, as the QEMU
 #   harness uses one.
@@ -44,6 +49,7 @@ coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any", "unstable-pac"] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-time = { version = "0.5", features = ["defmt"] }
+embassy-net = { version = "0.9", features = ["defmt", "medium-ethernet", "proto-ipv4", "udp", "auto-icmp-echo-reply"] }
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
 cortex-m-semihosting = "0.5"
