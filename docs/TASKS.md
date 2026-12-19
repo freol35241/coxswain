@@ -271,6 +271,10 @@ this before freezing far-end firmware.
 
 - [ ] coxswain-conn-h753: Embassy binding on NUCLEO-H753ZI. Manifest blob from
       A/B flash banks, signature verification, fallback + safe-mode boot path.
+      Started: `boot_check` selects bank A, else B, else safe mode from flash
+      bank 2 with the build-time public key, and an opt-in bench test
+      (`tests/h753_boot.rs`, COXSWAIN_H753_PROBE=1) covers it on the board.
+      Safe mode is only reported until the supervisor runs on the H7.
 - [ ] zenoh-pico uplink for the Keelson adapter subset.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
 - [ ] Bench milestone: the same simulator scenario passing on host and on the

@@ -1,0 +1,113 @@
+//! Helpers the integration tests share: spawning tools with captured
+//! output, and building, flashing and running crates/coxswain-conn-h753's
+//! binaries on the NUCLEO-H753ZI. Each test file compiles this module on its
+//! own and uses only part of it.
+#![allow(dead_code)]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
+pub const H753_CHIP: &str = "STM32H753ZITx";
+
+/// `None` (skip) unless `COXSWAIN_H753_PROBE` is set. Opt-in, not probed:
+/// a debug probe on the bus does not mean the board on it may be reflashed.
+pub fn require_h753(what: &str) -> Option<()> {
+    if std::env::var_os("COXSWAIN_H753_PROBE").is_none() {
+        eprintln!(
+            "{what}: skipping the NUCLEO-H753ZI run; set COXSWAIN_H753_PROBE=1 with the board \
+             attached and probe-rs on PATH to flash and run it."
+        );
+        return None;
+    }
+    Some(())
+}
+
+/// Builds one of crates/coxswain-conn-h753's binaries in release, with the
+/// root .cargo/config.toml's flags left in force (flip-link and link.x are
+/// that crate's real link setup), and returns the ELF's path.
+pub fn build_h753_bin(bin: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("coxswain-conn-h753");
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&dir).args([
+        "build",
+        "--release",
+        "--target",
+        "thumbv7em-none-eabihf",
+        "--bin",
+        bin,
+    ]);
+    let (status, output) = spawn_and_capture(
+        cmd,
+        BUILD_TIMEOUT,
+        &format!("cargo build --bin {bin} (conn-h753)"),
+    );
+    assert!(
+        status.success(),
+        "cargo build of coxswain-conn-h753 {bin} failed:\n{output}"
+    );
+    dir.join("target")
+        .join("thumbv7em-none-eabihf")
+        .join("release")
+        .join(bin)
+}
+
+/// Flashes and runs `elf` on the attached board; `probe-rs run` returns
+/// when the firmware exits over semihosting, with its exit status.
+pub fn run_on_h753(elf: &Path) -> (std::process::ExitStatus, String) {
+    let mut cmd = Command::new("probe-rs");
+    cmd.args(["run", "--chip", H753_CHIP]).arg(elf);
+    spawn_and_capture(cmd, PROBE_TIMEOUT, "probe-rs run")
+}
+
+/// Spawns `cmd` with piped stdout/stderr, drains both concurrently on
+/// dedicated threads (a `cargo build`'s combined output can exceed the OS
+/// pipe buffer, and reading only after the child exits would deadlock a
+/// child still blocked on a full pipe), and waits up to `budget` before
+/// killing it. Returns the exit status and the interleaved stdout+stderr.
+pub fn spawn_and_capture(
+    mut cmd: Command,
+    budget: Duration,
+    what: &str,
+) -> (std::process::ExitStatus, String) {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {what}: {e}"));
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let deadline = Instant::now() + budget;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll child status") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} timed out after {budget:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let mut out = out_handle.join().unwrap();
+    out.push_str(&err_handle.join().unwrap());
+    (status, out)
+}

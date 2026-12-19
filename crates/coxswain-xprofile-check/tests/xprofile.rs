@@ -23,17 +23,16 @@
 //! turn a divergent field index back into "which quantity, decision or raw
 //! number".
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use coxswain_xprofile_scenario::{FIELDS_PER_RECORD, NUM_TICKS, run};
 
-const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+mod common;
+use common::{BUILD_TIMEOUT, build_h753_bin, require_h753, run_on_h753, spawn_and_capture};
+
 const QEMU_TIMEOUT: Duration = Duration::from_secs(60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
-const H753_CHIP: &str = "STM32H753ZITx";
 
 fn target_crate_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR is crates/coxswain-xprofile-check; the target crate
@@ -94,55 +93,6 @@ fn build_target_bin(bin: &str) -> PathBuf {
         .join(bin)
 }
 
-/// `None` (skip) unless `COXSWAIN_H753_PROBE` is set. Opt-in, not probed:
-/// a debug probe on the bus does not mean the board on it may be reflashed.
-fn require_h753() -> Option<()> {
-    if std::env::var_os("COXSWAIN_H753_PROBE").is_none() {
-        eprintln!(
-            "xprofile: skipping the NUCLEO-H753ZI run; set COXSWAIN_H753_PROBE=1 with the board \
-             attached and probe-rs on PATH to flash and run it."
-        );
-        return None;
-    }
-    Some(())
-}
-
-/// Builds crates/coxswain-conn-h753's scenario_check in release, with the
-/// root .cargo/config.toml's flags left in force (flip-link and link.x are
-/// that crate's real link setup), and returns the ELF's path.
-fn build_h753_scenario() -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("coxswain-conn-h753");
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.current_dir(&dir).args([
-        "build",
-        "--release",
-        "--target",
-        "thumbv7em-none-eabihf",
-        "--bin",
-        "scenario_check",
-    ]);
-    let (status, output) = spawn_and_capture(cmd, BUILD_TIMEOUT, "cargo build (conn-h753)");
-    assert!(
-        status.success(),
-        "cargo build of coxswain-conn-h753 scenario_check failed:\n{output}"
-    );
-    dir.join("target")
-        .join("thumbv7em-none-eabihf")
-        .join("release")
-        .join("scenario_check")
-}
-
-/// Flashes and runs `elf` on the attached board; `probe-rs run` returns
-/// when the firmware exits over semihosting, with its exit status.
-fn run_on_h753(elf: &Path) -> (std::process::ExitStatus, String) {
-    let mut cmd = Command::new("probe-rs");
-    cmd.args(["run", "--chip", H753_CHIP]).arg(elf);
-    spawn_and_capture(cmd, PROBE_TIMEOUT, "probe-rs run")
-}
-
 /// Runs `elf` under QEMU's mps2-an500 (Cortex-M7 + FPU) with ARM
 /// semihosting enabled for stdout and `debug::exit`, and returns (exit
 /// status, captured stdout+stderr).
@@ -160,52 +110,6 @@ fn run_under_qemu(elf: &Path) -> (std::process::ExitStatus, String) {
     ])
     .arg(elf);
     spawn_and_capture(cmd, QEMU_TIMEOUT, "qemu-system-arm")
-}
-
-/// Spawns `cmd` with piped stdout/stderr, drains both concurrently on
-/// dedicated threads (a `cargo build`'s combined output can exceed the OS
-/// pipe buffer, and reading only after the child exits would deadlock a
-/// child still blocked on a full pipe), and waits up to `budget` before
-/// killing it. Returns the exit status and the interleaved stdout+stderr.
-fn spawn_and_capture(
-    mut cmd: Command,
-    budget: Duration,
-    what: &str,
-) -> (std::process::ExitStatus, String) {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("spawn {what}: {e}"));
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let out_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
-    });
-
-    let deadline = Instant::now() + budget;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("poll child status") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{what} timed out after {budget:?}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
-    let mut out = out_handle.join().unwrap();
-    out.push_str(&err_handle.join().unwrap());
-    (status, out)
 }
 
 /// Parses `TICK <i> <hex u64>...` lines out of the target's semihosting or
@@ -455,11 +359,11 @@ fn blob_overflow_is_rejected_not_panicked_on_thumbv7em_under_qemu() {
 /// tick timing line (see `--nocapture`).
 #[test]
 fn estimator_guidance_supervisor_match_on_nucleo_h753() {
-    let Some(()) = require_h753() else {
+    let Some(()) = require_h753("xprofile") else {
         return;
     };
 
-    let elf = build_h753_scenario();
+    let elf = build_h753_bin("scenario_check");
     let (status, raw) = run_on_h753(&elf);
     assert!(
         status.success(),

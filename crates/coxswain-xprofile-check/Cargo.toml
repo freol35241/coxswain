@@ -12,4 +12,7 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
+# std: tests/h753_boot.rs compiles and signs the manifests it writes to the
+# board's banks.
+coxswain-manifest = { path = "../coxswain-manifest", features = ["std"] }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }

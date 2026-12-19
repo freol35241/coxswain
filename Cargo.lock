@@ -508,6 +508,7 @@ dependencies = [
 name = "coxswain-xprofile-check"
 version = "0.1.0"
 dependencies = [
+ "coxswain-manifest",
  "coxswain-xprofile-scenario",
 ]
 
