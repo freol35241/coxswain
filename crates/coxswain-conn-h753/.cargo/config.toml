@@ -1,0 +1,8 @@
+# Merged with the root .cargo/config.toml (cargo concatenates rustflags), so
+# only the H7 firmware gets this: plain thumbv7em-none-eabihf assumes a
+# single-precision FPU and does f64 in software, but the H753's Cortex-M7 has
+# the double-precision FPU D-023 relies on. Measured on the bench
+# (2026-12-18): worst tick 922 us soft-float, 93 us with it, and the xprofile
+# trajectory stays bit-identical to the host.
+[target.thumbv7em-none-eabihf]
+rustflags = ["-C", "target-cpu=cortex-m7"]
