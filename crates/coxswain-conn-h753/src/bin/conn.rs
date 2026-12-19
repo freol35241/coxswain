@@ -1,9 +1,17 @@
 //! The conn node (TASKS Phase 8).
 //!
 //! Boot: read and clear the reset cause, select a manifest bank, decide the
-//! mode, start the watchdog (`conn_node.watchdog_ms`, or the firmware
-//! default without a manifest). Then, every 100 ms: estimator health and
-//! state, supervisor tick, feed the watchdog.
+//! mode, bring the network up, start the watchdog (`conn_node.watchdog_ms`,
+//! or the firmware default without a manifest). Then, every 100 ms:
+//! estimator health and state, supervisor tick, feed the watchdog.
+//!
+//! Two priorities. The control loop runs on an interrupt executor, above
+//! everything at thread level: the network stack and the zenoh uplink
+//! (D-043) can be slow, dead or reconnecting without delaying a tick. The
+//! loop hands the uplink its status through a `Signal`, which overwrites
+//! and never waits. The uplink connects to the bench router endpoint,
+//! publishes the status once a second, and on any failure drops the session
+//! and reconnects with backoff.
 //!
 //! Safe mode (no valid manifest, or the last reset was the watchdog's)
 //! never grants the conn to autonomy (D-013). With no manifest there is no
@@ -22,6 +30,9 @@
 //! WATCHDOG timeout_ms=<n>
 //! TICK <n> conn=<unheld|held:id> arming=<disarmed|armed> level=<..> failsafe=<..>
 //! TICK <n> supervisor=none          (no manifest)
+//! UPLINK up endpoint=<endpoint>      (each time a session opens)
+//! UPLINK down                        (each time one ends)
+//! TIMING tick_late_max_us=<n>        (before DONE)
 //! ```
 //!
 //! Bench hooks, compiled in only when set at build time, so a production
@@ -36,24 +47,66 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::Write as _;
+
 use cortex_m_semihosting::debug;
 use defmt::println;
-use embassy_executor::Spawner;
-use embassy_time::{Duration, Instant, Ticker};
+use embassy_executor::{InterruptExecutor, Spawner};
+use embassy_futures::select::select;
+use embassy_net::{Runner, Stack, StackResources};
+use embassy_stm32::interrupt::{self, InterruptExt, Priority};
+use embassy_stm32::peripherals::IWDG1;
+use embassy_stm32::wdg::IndependentWatchdog;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Ticker, Timer};
+use zenoh_nostd::session::zenoh;
+use zenoh_nostd::session::{Endpoint, Session};
 use {defmt_rtt as _, panic_probe as _};
 
 use coxswain_conn_h753::boot::{self, hex, reason};
 use coxswain_conn_h753::node::{self, Mode};
 use coxswain_conn_h753::reset::{self, Cause};
-use coxswain_conn_h753::{clocks, rtt, watchdog};
+use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
+use coxswain_conn_h753::{clocks, entropy, net, rtt, watchdog};
 use coxswain_contract::{ArmingState, ConnState, HealthLevel, PowerStatus, Timestamp};
 use coxswain_estimator::Estimator;
 use coxswain_manifest::{Bank, CompiledManifest, Selection};
 use coxswain_supervisor::{FailsafeCause, Supervisor};
 
 const TICK: Duration = Duration::from_millis(100);
-/// One status line a second.
+/// One status line a second, on RTT and on the uplink.
 const REPORT_EVERY: u32 = 10;
+
+/// The bench router (net::HOST). Not yet manifest data: where the vessel's
+/// router is belongs in the manifest once the H7 joins a real network.
+const UPLINK_ENDPOINT: &str = "tcp/10.10.20.1:7447";
+/// Not yet a Keelson subject: an interim text status, until the conn loop
+/// has Keelson payloads to publish.
+const STATUS_KEY: &str = "coxswain/h753/status";
+const BACKOFF_MIN: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// The control loop's executor: a spare interrupt (UART4 is unused on this
+/// board), above thread mode, where main, the network and the uplink run.
+static CONTROL: InterruptExecutor = InterruptExecutor::new();
+
+#[embassy_stm32::pac::interrupt]
+unsafe fn UART4() {
+    // SAFETY: UART4 is reserved for CONTROL and nothing else enables it.
+    unsafe { CONTROL.on_interrupt() }
+}
+
+/// The latest status, from the control loop to the uplink.
+static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
+
+#[derive(Clone, Copy)]
+struct Status {
+    tick: u32,
+    mode: Mode,
+    /// None with no manifest: no supervisor.
+    directive: Option<(ConnState, ArmingState, HealthLevel, Option<FailsafeCause>)>,
+}
 
 const EXIT_AFTER_TICKS: Option<u32> = parse(option_env!("COXSWAIN_CONN_EXIT_AFTER_TICKS"));
 const STALL_AT_TICK: Option<u32> = parse(option_env!("COXSWAIN_CONN_STALL_AT_TICK"));
@@ -98,6 +151,13 @@ fn failsafe_name(cause: Option<FailsafeCause>) -> &'static str {
     }
 }
 
+fn arming_name(arming: ArmingState) -> &'static str {
+    match arming {
+        ArmingState::Disarmed => "disarmed",
+        ArmingState::Armed => "armed",
+    }
+}
+
 fn level_name(level: HealthLevel) -> &'static str {
     match level {
         HealthLevel::Nominal => "nominal",
@@ -107,7 +167,7 @@ fn level_name(level: HealthLevel) -> &'static str {
 }
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     // First, so the flags describe this boot's reset and nothing else.
     let cause = reset::take_cause();
     let p = embassy_stm32::init(clocks());
@@ -145,25 +205,69 @@ async fn main(_spawner: Spawner) {
     let mode = node::mode(cause, &selection);
     println!("MODE {=str}", mode.name());
 
+    // The network comes up before the watchdog starts: bringing the MAC
+    // and PHY up takes longer than the shortest watchdog a manifest may
+    // set. Both network tasks run at thread level, below the control loop.
+    entropy::seed(p.RNG);
+    let device = net::device(net::Pins {
+        eth: p.ETH,
+        sma: p.ETH_SMA,
+        ref_clk: p.PA1,
+        mdio: p.PA2,
+        crs_dv: p.PA7,
+        mdc: p.PC1,
+        rx_d0: p.PC4,
+        rx_d1: p.PC5,
+        tx_en: p.PG11,
+        tx_d0: p.PG13,
+        tx_d1: p.PB13,
+    });
+    let resources = cortex_m::singleton!(: StackResources<3> = StackResources::new()).unwrap();
+    let (stack, runner) = embassy_net::new(device, net::config(), resources, net::seed());
+    spawner.spawn(net_task(runner).unwrap());
+    spawner.spawn(uplink_task(stack).unwrap());
+
     let timeout_ms = manifest
         .as_ref()
         .map_or(watchdog::DEFAULT_TIMEOUT_MS, |m| m.conn_node.watchdog_ms);
-    let mut wdg = watchdog::start(p.IWDG1, timeout_ms);
+    let wdg = watchdog::start(p.IWDG1, timeout_ms);
     println!("WATCHDOG timeout_ms={=u32}", timeout_ms);
 
     // No manifest, no vessel config: nothing for the supervisor to run on.
-    let mut services = manifest.as_ref().map(|m| {
+    let services = manifest.as_ref().map(|m| {
         let cfg = node::vessel_config(m, mode);
         (Estimator::new(&cfg), Supervisor::new(&cfg))
     });
 
+    interrupt::UART4.set_priority(Priority::P6);
+    let control_spawner = CONTROL.start(interrupt::UART4);
+    control_spawner.spawn(control(wdg, services, mode, cause).unwrap());
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, net::Device>) -> ! {
+    runner.run().await
+}
+
+#[embassy_executor::task]
+async fn control(
+    mut wdg: IndependentWatchdog<'static, IWDG1>,
+    mut services: Option<(Estimator, Supervisor)>,
+    mode: Mode,
+    cause: Cause,
+) {
     let mut ticker = Ticker::every(TICK);
+    let start = Instant::now();
+    let mut late_max = Duration::from_ticks(0);
     let mut tick: u32 = 0;
     loop {
         ticker.next().await;
         tick += 1;
+        let scheduled = start + TICK * tick;
+        late_max = late_max.max(Instant::now().saturating_duration_since(scheduled));
         let t = now();
 
+        let mut directive = None;
         if let Some((estimator, supervisor)) = services.as_mut() {
             let health = estimator.health(t);
             let state = estimator.state(t);
@@ -173,31 +277,38 @@ async fn main(_spawner: Spawner) {
                 t,
                 voltage_v: f64::NAN,
             };
-            let directive = supervisor.tick(t, &health, state.as_ref(), &power);
+            let d = supervisor.tick(t, &health, state.as_ref(), &power);
             if mode != Mode::Normal {
                 // Safe mode's promise, checked every tick.
                 assert!(
-                    !matches!(directive.conn, ConnState::Held(id) if id == coxswain_contract::AUTONOMY),
+                    !matches!(d.conn, ConnState::Held(id) if id == coxswain_contract::AUTONOMY),
                     "safe mode granted the conn to autonomy"
                 );
             }
-            if tick.is_multiple_of(REPORT_EVERY) {
-                let (conn, holder) = conn_name(directive.conn);
-                println!(
-                    "TICK {=u32} conn={=str}:{=u16} arming={=str} level={=str} failsafe={=str}",
-                    tick,
-                    conn,
-                    holder,
-                    match directive.arming {
-                        ArmingState::Disarmed => "disarmed",
-                        ArmingState::Armed => "armed",
-                    },
-                    level_name(health.level),
-                    failsafe_name(directive.failsafe),
-                );
+            directive = Some((d.conn, d.arming, health.level, d.failsafe));
+        }
+
+        if tick.is_multiple_of(REPORT_EVERY) {
+            match directive {
+                Some((conn, arming, level, failsafe)) => {
+                    let (conn, holder) = conn_name(conn);
+                    println!(
+                        "TICK {=u32} conn={=str}:{=u16} arming={=str} level={=str} failsafe={=str}",
+                        tick,
+                        conn,
+                        holder,
+                        arming_name(arming),
+                        level_name(level),
+                        failsafe_name(failsafe),
+                    );
+                }
+                None => println!("TICK {=u32} supervisor=none", tick),
             }
-        } else if tick.is_multiple_of(REPORT_EVERY) {
-            println!("TICK {=u32} supervisor=none", tick);
+            STATUS.signal(Status {
+                tick,
+                mode,
+                directive,
+            });
         }
 
         if STALL_AT_TICK == Some(tick) && cause != Cause::IndependentWatchdog {
@@ -209,8 +320,99 @@ async fn main(_spawner: Spawner) {
         wdg.pet();
 
         if EXIT_AFTER_TICKS == Some(tick) {
+            println!("TIMING tick_late_max_us={=u64}", late_max.as_micros());
             println!("DONE");
             debug::exit(debug::EXIT_SUCCESS);
         }
+    }
+}
+
+/// Keeps one zenoh session open to the router, publishing each status the
+/// control loop signals; on any failure, drops it and reconnects with
+/// backoff. Runs at thread level: nothing here can delay a tick.
+#[embassy_executor::task]
+async fn uplink_task(stack: Stack<'static>) -> ! {
+    stack.wait_config_up().await;
+    let config = Config::new(TcpLinkManager::new(stack));
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let endpoint = Endpoint::try_from(UPLINK_ENDPOINT).unwrap();
+        let builder = zenoh::session!(Config: config);
+        if let Ok(session) = builder.connect(endpoint).await {
+            println!("UPLINK up endpoint={=str}", UPLINK_ENDPOINT);
+            backoff = BACKOFF_MIN;
+            select(session.run(), publish(&session)).await;
+            println!("UPLINK down");
+        }
+        Timer::after(backoff).await;
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+/// Publishes each status as it comes; returns when a put fails.
+async fn publish(session: &Session<'_, Config>) {
+    let key = zenoh::keyexpr::new(STATUS_KEY).unwrap();
+    let Ok(publisher) = session.declare_publisher(key).finish().await else {
+        return;
+    };
+    // A status from before this session is stale: wait for the next one.
+    STATUS.reset();
+    loop {
+        let status = STATUS.wait().await;
+        let mut line = Line::new();
+        status_line(&mut line, &status);
+        if publisher.put(line.as_bytes()).finish().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// `tick=<n> mode=<..> conn=<..>:<id> arming=<..> level=<..> failsafe=<..>`,
+/// or `tick=<n> mode=<..> supervisor=none`.
+fn status_line(out: &mut Line, s: &Status) {
+    let _ = write!(out, "tick={} mode={}", s.tick, s.mode.name());
+    match s.directive {
+        Some((conn, arming, level, failsafe)) => {
+            let (conn, holder) = conn_name(conn);
+            let _ = write!(
+                out,
+                " conn={}:{} arming={} level={} failsafe={}",
+                conn,
+                holder,
+                arming_name(arming),
+                level_name(level),
+                failsafe_name(failsafe),
+            );
+        }
+        None => {
+            let _ = write!(out, " supervisor=none");
+        }
+    }
+}
+
+/// A fixed buffer to format one status line into; anything past it is cut.
+struct Line {
+    buf: [u8; 160],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Self {
+        Self {
+            buf: [0; 160],
+            len: 0,
+        }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
     }
 }

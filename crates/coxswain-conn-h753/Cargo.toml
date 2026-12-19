@@ -13,7 +13,8 @@
 #   reports the watchdog reset on the next boot.
 # - conn: the conn node itself. Boots (reset cause, manifest bank, mode),
 #   then runs the estimator and supervisor on the 100 ms tick and feeds the
-#   watchdog.
+#   watchdog, on an interrupt executor above the network, while the zenoh
+#   uplink publishes its status and reconnects as needed.
 # - net_check: Ethernet. Link up on the static bench address, UDP both ways
 #   with the host, and ping answered by the stack.
 # - zenoh_check: a zenoh session over that link (zenoh-nostd), publishing
@@ -41,6 +42,9 @@
 #   implements, used by the zenoh link in src/lib.rs `uplink`.
 # - embassy-futures: select between the zenoh session's run loop and the
 #   application.
+# - embassy-sync: the Signal that hands the control loop's status to the
+#   uplink without the loop ever waiting. embassy-executor's
+#   "executor-interrupt" runs that loop above thread mode.
 # - cortex-m, cortex-m-rt: reset/vector runtime and the DWT cycle counter.
 # - cortex-m-semihosting: a clean exit code to `probe-rs run`, as the QEMU
 #   harness uses one.
@@ -60,7 +64,8 @@ coxswain-manifest = { path = "../coxswain-manifest" }
 coxswain-supervisor = { path = "../coxswain-supervisor" }
 coxswain-xprofile-scenario = { path = "../coxswain-xprofile-scenario" }
 embassy-stm32 = { version = "0.6", features = ["stm32h753zi", "defmt", "time-driver-any", "unstable-pac"] }
-embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-sync = "0.8"
 # Held below 0.5.2, which made with_timeout generic over Into<Duration> and
 # breaks type inference inside zenoh-nostd at the pinned rev.
 embassy-time = { version = ">=0.5.1, <0.5.2", features = ["defmt"] }

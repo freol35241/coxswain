@@ -13,62 +13,47 @@
 //! the router half needs zenohd on PATH (.devcontainer/postCreate.sh).
 
 mod common;
-use common::{build_h753_bin, require_h753, run_on_h753};
+use common::{
+    BENCH_ZENOH_ENDPOINT as ENDPOINT, Zenohd, build_h753_bin, require_h753_eth, run_on_h753,
+    zenoh_config,
+};
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use zenoh::Wait;
 
-/// zenoh_check's `ENDPOINT`.
-const ENDPOINT: &str = "tcp/10.10.20.1:7447";
 const FIRST_HELLO_TIMEOUT: Duration = Duration::from_secs(90);
-const ROUTER_BRING_UP: Duration = Duration::from_secs(10);
-
-fn config(pairs: &[(&str, String)]) -> zenoh::Config {
-    let mut config = zenoh::Config::default();
-    config
-        .insert_json5("scouting/multicast/enabled", "false")
-        .unwrap();
-    config
-        .insert_json5("scouting/gossip/enabled", "false")
-        .unwrap();
-    for (key, value) in pairs {
-        config.insert_json5(key, value).unwrap();
-    }
-    config
-}
-
-/// Kills zenohd when the test ends, pass or fail.
-struct Reaped(Child);
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+const PEER_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 fn zenoh_pub_sub_with_nucleo_h753() {
-    let Some(()) = require_h753("h753_zenoh") else {
+    let Some(()) = require_h753_eth("h753_zenoh") else {
         return;
     };
-    if std::env::var_os("COXSWAIN_H753_ETH").is_none() {
-        eprintln!(
-            "h753_zenoh: skipping; set COXSWAIN_H753_ETH=1 with the board's Ethernet cabled to a \
-             host port that has 10.10.20.1/24."
-        );
-        return;
-    }
     let elf = build_h753_bin("zenoh_check");
 
     // Peer to peer: the board's one link ends at this test's session.
-    let peer = zenoh::open(config(&[
-        ("mode", "\"peer\"".into()),
-        ("listen/endpoints", format!("[\"{ENDPOINT}\"]")),
-    ]))
-    .wait()
-    .expect("open the host zenoh peer");
+    // Retried: once in a full board-suite run, opening it failed within
+    // 0.15 s, unreproduced since; the error is printed if it recurs.
+    let deadline = Instant::now() + PEER_OPEN_TIMEOUT;
+    let peer = loop {
+        match zenoh::open(zenoh_config(&[
+            ("mode", "\"peer\"".into()),
+            ("listen/endpoints", format!("[\"{ENDPOINT}\"]")),
+        ]))
+        .wait()
+        {
+            Ok(session) => break session,
+            Err(e) => {
+                eprintln!("h753_zenoh: opening the host peer failed, retrying: {e}");
+                assert!(
+                    Instant::now() < deadline,
+                    "could not open the host peer: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    };
     exchange(&peer, &elf, "peer");
     // The board's end of the link died with the firmware's exit, so close
     // times out waiting on it; what matters is that the listener is gone
@@ -76,35 +61,13 @@ fn zenoh_pub_sub_with_nucleo_h753() {
     let _ = peer.close().wait();
 
     // Through a router: the board and this test are both its clients.
-    let mut zenohd = Command::new("zenohd")
-        .args(["--listen", ENDPOINT, "--no-multicast-scouting"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(Reaped)
-        .expect("zenohd on PATH (see .devcontainer/postCreate.sh)");
-    let client_config = || {
-        config(&[
-            ("mode", "\"client\"".into()),
-            ("connect/endpoints", format!("[\"{ENDPOINT}\"]")),
-        ])
-    };
-    let deadline = Instant::now() + ROUTER_BRING_UP;
-    let client = loop {
-        match zenoh::open(client_config()).wait() {
-            Ok(session) => break session,
-            Err(e) => {
-                assert!(Instant::now() < deadline, "zenohd never became ready: {e}");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    };
+    let (mut zenohd, client) = Zenohd::start(ENDPOINT);
     exchange(&client, &elf, "router");
     // zenohd exits if it cannot bind ENDPOINT, as it would if the peer's
     // listener had outlived its close; alive now means the run above went
     // through it.
     assert!(
-        zenohd.0.try_wait().unwrap().is_none(),
+        zenohd.alive(),
         "zenohd exited: the router run did not go through it"
     );
     let _ = client.close().wait();
