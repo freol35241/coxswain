@@ -362,7 +362,9 @@ pub struct RcClaimantEntry {
 pub struct ConnNodeEntry {
     /// Hardware profile name, not necessarily fabricated hardware (D-016).
     pub board: FixedStr32,
-    /// Hardware watchdog kick interval.
+    /// Hardware watchdog timeout: the conn node resets if its control loop
+    /// goes this long without feeding the watchdog. Longer than the 100 ms
+    /// control tick, at most 32 768 ms (validated).
     pub watchdog_ms: u32,
     /// The declared self-sufficiency promise (D-034), checked against the
     /// buses at compile time. Release builds refuse `false`.

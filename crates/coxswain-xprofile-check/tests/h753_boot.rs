@@ -10,34 +10,13 @@
 //! Opt-in (`COXSWAIN_H753_PROBE=1`) like the xprofile board test: it
 //! rewrites the board's program flash and both manifest banks.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 mod common;
-use common::{PROBE_TIMEOUT, build_h753_bin, require_h753, run_on_h753, spawn_and_capture};
-
-/// crates/coxswain-conn-h753/src/lib.rs `boot::BANK_A` and `BANK_B`.
-const BANK_A: u32 = 0x0810_0000;
-const BANK_B: u32 = 0x0812_0000;
-
-const EXAMPLE: &str = include_str!("../../coxswain-manifest/tests/example.toml");
-const RUDDERBOAT: &str = include_str!("../../coxswain-manifest/tests/rudderboat.toml");
-// The firmware's default key is this seed's public key (build.rs); a
-// mismatch shows up as every case booting into safe mode.
-const SEED: &[u8] = include_bytes!("../../coxswain-manifest/tests/test_key.seed");
-
-fn blob(source: &str) -> Vec<u8> {
-    let manifest = coxswain_manifest::compile(source).expect("manifest compiles");
-    coxswain_manifest::write(&manifest, SEED.try_into().expect("32-byte seed"))
-}
-
-/// What one bank holds for a case.
-#[derive(Clone)]
-enum Content {
-    Blob(Vec<u8>),
-    /// Erased flash: what a bank holds before anything is commissioned.
-    Erased,
-}
+use common::{
+    BANK_A, BANK_B, Content, EXAMPLE, RUDDERBOAT, blob, build_h753_bin, require_h753, run_on_h753,
+    scratch_dir, write_bank,
+};
 
 fn bad_crc(mut blob: Vec<u8>) -> Content {
     blob[20] ^= 0x01;
@@ -47,35 +26,6 @@ fn bad_crc(mut blob: Vec<u8>) -> Content {
 fn bad_signature(mut blob: Vec<u8>) -> Content {
     *blob.last_mut().unwrap() ^= 0x01;
     Content::Blob(blob)
-}
-
-/// Writes `content` at `address`. probe-rs erases the whole sector it
-/// touches first, so the bank's earlier contents never leak into a case:
-/// for `Erased`, 32 bytes of 0xFF (one H7 flash word) erase the sector and
-/// leave it reading as erased.
-fn write_bank(dir: &Path, name: &str, address: u32, content: &Content) {
-    let bytes = match content {
-        Content::Blob(blob) => blob.clone(),
-        Content::Erased => vec![0xFF; 32],
-    };
-    let path = dir.join(name);
-    std::fs::write(&path, bytes).unwrap();
-    let mut cmd = Command::new("probe-rs");
-    cmd.args([
-        "download",
-        "--chip",
-        common::H753_CHIP,
-        "--binary-format",
-        "bin",
-        "--base-address",
-        &format!("{address:#010x}"),
-    ])
-    .arg(&path);
-    let (status, output) = spawn_and_capture(cmd, PROBE_TIMEOUT, "probe-rs download");
-    assert!(
-        status.success(),
-        "probe-rs download to {address:#010x} failed:\n{output}"
-    );
 }
 
 /// The firmware's one-line verdict: the `BOOT` line and any `REJECTED A`.
@@ -122,12 +72,6 @@ fn boot_line(bank: &str, blob: &[u8], source: &str) -> String {
     )
 }
 
-fn scratch_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("coxswain-h753-boot-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 /// One test, not one per case: the cases share one board and must not run
 /// in parallel.
 #[test]
@@ -136,7 +80,7 @@ fn manifest_bank_selection_on_nucleo_h753() {
         return;
     };
     let elf = build_h753_bin("boot_check");
-    let dir = scratch_dir();
+    let dir = scratch_dir("h753-boot");
 
     let example = blob(EXAMPLE);
     let rudderboat = blob(RUDDERBOAT);

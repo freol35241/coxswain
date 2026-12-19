@@ -83,6 +83,11 @@ const FOSSEN_FIELDS: [&str; 8] = [
 const FOSSEN_OPTIONAL_FIELDS: [&str; 7] =
     ["x_g_m", "y_rdot", "n_vdot", "y_uv", "y_ur", "n_uv", "n_ur"];
 
+/// The conn node's control tick (coxswain-hosted's period, the H7 loop's).
+const CONTROL_TICK_MS: u32 = 100;
+/// The STM32H7's IWDG at its slowest: 4096 counts at LSI/256 (32 kHz).
+const WATCHDOG_MAX_MS: u32 = 32_768;
+
 #[derive(Debug, PartialEq)]
 pub enum ValidateError {
     UnsupportedSchemaVersion(u16),
@@ -93,6 +98,9 @@ pub enum ValidateError {
         base_path: String,
     },
     UnknownBoard(String),
+    /// `conn_node.watchdog_ms` is not longer than the control tick, or longer
+    /// than the reference H7's independent watchdog can count.
+    WatchdogOutOfRange(u32),
     PortNotOnProfile {
         owner: String,
         port: String,
@@ -368,6 +376,11 @@ impl std::fmt::Display for ValidateError {
                 )
             }
             Self::UnknownBoard(b) => write!(f, "unknown conn_node.board profile {b:?}"),
+            Self::WatchdogOutOfRange(ms) => write!(
+                f,
+                "conn_node.watchdog_ms = {ms} out of range: must be longer than the \
+                 {CONTROL_TICK_MS} ms control tick and at most {WATCHDOG_MAX_MS} ms"
+            ),
             Self::PortNotOnProfile { owner, port, board } => {
                 write!(
                     f,
@@ -753,6 +766,11 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
 
     let board = m.conn_node.board.as_str();
     let allowed_ports = board_ports(board)?;
+
+    let watchdog_ms = m.conn_node.watchdog_ms;
+    if !(CONTROL_TICK_MS < watchdog_ms && watchdog_ms <= WATCHDOG_MAX_MS) {
+        return Err(ValidateError::WatchdogOutOfRange(watchdog_ms));
+    }
     let port_allowed = |port: &str| allowed_ports.is_none_or(|list| list.contains(&port));
 
     // Bus ids unique; ports on the profile; no duplicate physical port claims.

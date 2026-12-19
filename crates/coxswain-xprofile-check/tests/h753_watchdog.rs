@@ -45,7 +45,7 @@ fn watchdog_resets_a_stalled_loop_on_nucleo_h753() {
     assert_eq!(
         lines[1..],
         [
-            "ARMED timeout_us=500000",
+            "ARMED timeout_ms=500",
             "FED 15 times",
             "STALL",
             "RESET cause=iwdg",

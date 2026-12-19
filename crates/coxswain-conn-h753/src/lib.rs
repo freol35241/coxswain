@@ -67,6 +67,17 @@ pub mod boot {
         coxswain_manifest::select(a, b, &MANIFEST_PUBKEY, manifest)
     }
 
+    /// Lowercase hex of a 32-byte hash. The result is always ASCII.
+    pub fn hex(bytes: &[u8; 32]) -> [u8; 64] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; 64];
+        for (pair, byte) in out.chunks_exact_mut(2).zip(bytes) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 0x0f)];
+        }
+        out
+    }
+
     /// A short, stable name for each rejection, for logs and the bench test.
     pub fn reason(e: ReadError) -> &'static str {
         match e {
@@ -152,21 +163,90 @@ pub mod reset {
 /// independent of the main clock tree.
 pub mod watchdog {
     use embassy_stm32::Peri;
+    use embassy_stm32::pac::DBGMCU;
     use embassy_stm32::peripherals::IWDG1;
     use embassy_stm32::wdg::IndependentWatchdog;
 
-    /// Five 100 ms control ticks. Short enough that a hung loop is reset
-    /// well within a second; long enough not to trip on boot work such as
-    /// manifest selection (~9 ms). A first choice, cheap to change.
-    pub const TIMEOUT_US: u32 = 500_000;
+    /// The timeout when no manifest gives one (`conn_node.watchdog_ms`):
+    /// five 100 ms control ticks.
+    pub const DEFAULT_TIMEOUT_MS: u32 = 500;
 
-    /// Starts IWDG1. Once started it cannot be stopped short of a reset;
-    /// call `pet` at least every `TIMEOUT_US`. It keeps counting while a
-    /// debugger halts the core, so halting on the bench resets the board.
-    pub fn start(iwdg: Peri<'static, IWDG1>) -> IndependentWatchdog<'static, IWDG1> {
-        let mut wdg = IndependentWatchdog::new(iwdg, TIMEOUT_US);
+    /// Starts IWDG1 with `timeout_ms`, which the manifest compiler keeps
+    /// within 101..=32 768 ms. Once started it cannot be stopped short of a
+    /// reset; call `pet` at least every `timeout_ms`.
+    ///
+    /// Frozen while a debugger halts the core. The bench halts it to flash
+    /// and at the end of every run (a semihosting exit leaves it halted),
+    /// and a watchdog firing then left a stale reset flag for the next boot
+    /// to misread, or reset the chip under the probe mid-connect. Without a
+    /// debugger the core is never halted, so this changes nothing in
+    /// service.
+    pub fn start(
+        iwdg: Peri<'static, IWDG1>,
+        timeout_ms: u32,
+    ) -> IndependentWatchdog<'static, IWDG1> {
+        DBGMCU.apb4fzr1().modify(|w| w.set_iwdg1(true));
+        let mut wdg = IndependentWatchdog::new(iwdg, timeout_ms * 1000);
         wdg.unleash();
         wdg
+    }
+}
+
+/// How the conn node boots, from the reset cause and the manifest banks.
+pub mod node {
+    use coxswain_contract::{ConnGrantDefault, VesselConfig};
+    use coxswain_manifest::{CompiledManifest, Selection};
+
+    use crate::reset::Cause;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Normal,
+        /// The supervisor never grants the conn to autonomy (D-013).
+        Safe(SafeReason),
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum SafeReason {
+        /// Neither manifest bank verified.
+        NoManifest,
+        /// The last reset was the watchdog's: the previous boot hung. Safe
+        /// even with a valid manifest (TASKS Phase 8).
+        WatchdogReset,
+    }
+
+    impl Mode {
+        /// A short, stable name for logs and the bench test.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Normal => "normal",
+                Self::Safe(SafeReason::NoManifest) => "safe reason=no-manifest",
+                Self::Safe(SafeReason::WatchdogReset) => "safe reason=watchdog-reset",
+            }
+        }
+    }
+
+    pub fn mode(cause: Cause, selection: &Selection) -> Mode {
+        match selection {
+            Selection::SafeMode { .. } => Mode::Safe(SafeReason::NoManifest),
+            Selection::Active { .. } if cause == Cause::IndependentWatchdog => {
+                Mode::Safe(SafeReason::WatchdogReset)
+            }
+            Selection::Active { .. } => Mode::Normal,
+        }
+    }
+
+    /// The config the estimator and supervisor run on. In safe mode the
+    /// conn starts unheld whatever the manifest says
+    /// (`conn_grant_default`), so autonomy is never granted at boot.
+    /// Nothing on the H7 can request the conn yet; when claimant traffic
+    /// arrives, safe mode must gate it there too.
+    pub fn vessel_config(manifest: &CompiledManifest, mode: Mode) -> VesselConfig {
+        let mut cfg = manifest.config;
+        if mode != Mode::Normal {
+            cfg.supervisor.conn_grant_default = ConnGrantDefault::None;
+        }
+        cfg
     }
 }
 

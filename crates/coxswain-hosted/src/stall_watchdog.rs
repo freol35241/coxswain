@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Ten 100 ms ticks. Not `conn_node.watchdog_ms`: that field is the
-/// hardware watchdog's kick interval, a different quantity, and at 250 ms
+/// hardware watchdog's timeout on the conn node, and at 250 ms
 /// a non-realtime Linux scheduler would trip it on ordinary jitter. A false
 /// abort costs a restart, so this errs toward the loop being dead, not slow.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(1);

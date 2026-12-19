@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! RESET cause=<name>       every boot
-//! ARMED timeout_us=<n>
+//! ARMED timeout_ms=<n>
 //! FED <n> times
 //! STALL                    stops feeding; the watchdog fires
 //! DONE                     only after a watchdog reset
@@ -27,7 +27,7 @@ use coxswain_conn_h753::{SYSCLK_HZ, clocks, watchdog};
 /// The control tick.
 const TICK_CYCLES: u32 = SYSCLK_HZ / 10;
 /// Feed for three timeouts' worth of ticks.
-const FEEDS: u32 = 3 * watchdog::TIMEOUT_US / 100_000;
+const FEEDS: u32 = 3 * watchdog::DEFAULT_TIMEOUT_MS / 100;
 
 #[entry]
 fn main() -> ! {
@@ -47,8 +47,8 @@ fn main() -> ! {
         }
     }
 
-    let mut wdg = watchdog::start(p.IWDG1);
-    println!("ARMED timeout_us={=u32}", watchdog::TIMEOUT_US);
+    let mut wdg = watchdog::start(p.IWDG1, watchdog::DEFAULT_TIMEOUT_MS);
+    println!("ARMED timeout_ms={=u32}", watchdog::DEFAULT_TIMEOUT_MS);
     for _ in 0..FEEDS {
         cortex_m::asm::delay(TICK_CYCLES);
         wdg.pet();

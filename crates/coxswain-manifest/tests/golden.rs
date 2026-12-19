@@ -193,6 +193,29 @@ fn rejects_unknown_board() {
     ));
 }
 
+// conn_node.watchdog_ms is the hardware watchdog timeout: longer than the
+// 100 ms control tick, at most the H7 IWDG's 32 768 ms.
+#[test]
+fn rejects_watchdog_not_longer_than_the_tick() {
+    let src = patched("watchdog_ms    = 250", "watchdog_ms    = 100");
+    assert!(matches!(
+        expect_invalid(&src),
+        ValidateError::WatchdogOutOfRange(100)
+    ));
+}
+
+#[test]
+fn rejects_watchdog_longer_than_the_iwdg_counts() {
+    let src = patched("watchdog_ms    = 250", "watchdog_ms    = 32769");
+    assert!(matches!(
+        expect_invalid(&src),
+        ValidateError::WatchdogOutOfRange(32769)
+    ));
+    // The bound itself is allowed.
+    let src = patched("watchdog_ms    = 250", "watchdog_ms    = 32768");
+    coxswain_manifest::compile(&src).expect("32 768 ms is the IWDG's longest, allowed");
+}
+
 // Rule 2: port not on the board profile.
 #[test]
 fn rejects_port_not_on_profile() {
