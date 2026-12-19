@@ -4,5 +4,10 @@
 # the double-precision FPU D-023 relies on. Measured on the bench
 # (2026-12-18): worst tick 922 us soft-float, 93 us with it, and the xprofile
 # trajectory stays bit-identical to the host.
+#
+# linker=rust-lld replaces the root's flip-link for this crate only (the
+# later -C linker wins). flip-link moves the stack below the statics in the
+# RAM region; here the stack has DTCM to itself instead, with the reserved
+# addresses under DTCM as the overflow guard (memory.x).
 [target.thumbv7em-none-eabihf]
-rustflags = ["-C", "target-cpu=cortex-m7"]
+rustflags = ["-C", "target-cpu=cortex-m7", "-C", "linker=rust-lld"]

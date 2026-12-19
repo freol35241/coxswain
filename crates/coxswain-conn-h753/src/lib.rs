@@ -285,8 +285,6 @@ pub mod rtt {
 
 /// Ethernet on the NUCLEO-H753ZI: the on-board LAN8742A PHY over RMII.
 pub mod net {
-    use core::mem::MaybeUninit;
-
     use embassy_net::{Ipv4Address, Ipv4Cidr, StaticConfigV4};
     use embassy_stm32::eth::{self, Ethernet, GenericPhy, PacketQueue, Sma};
     use embassy_stm32::peripherals::{
@@ -330,34 +328,13 @@ pub mod net {
         pub tx_d1: Peri<'static, PB13>,
     }
 
-    type Queue = PacketQueue<4, 4>;
-
-    /// DMA descriptors and buffers go at the start of AXI SRAM: the Ethernet
-    /// DMA cannot reach DTCM, where the linker puts everything else, and
-    /// memory.x leaves AXI SRAM out of every region, so nothing else is there.
-    const QUEUE_ADDR: usize = 0x2400_0000;
-    const AXI_SRAM_LEN: usize = 512 * 1024;
-    const _: () = assert!(size_of::<Queue>() <= AXI_SRAM_LEN);
-    const _: () = assert!(QUEUE_ADDR.is_multiple_of(align_of::<Queue>()));
-
     /// Brings the MAC and PHY up. Call once: the packet queue is a single
     /// static, and a second call panics.
     pub fn device(pins: Pins) -> Device {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        static TAKEN: AtomicBool = AtomicBool::new(false);
-        assert!(
-            !TAKEN.swap(true, Ordering::AcqRel),
-            "net::device called twice"
-        );
-        // SAFETY: AXI SRAM is always mapped and nothing else uses it (see
-        // QUEUE_ADDR); the flag above makes this the only reference, the
-        // asserts above that it fits and is aligned, and init zeroes it in
-        // place, which is a valid PacketQueue.
-        let queue: &'static mut Queue = unsafe {
-            let slot = &mut *(QUEUE_ADDR as *mut MaybeUninit<Queue>);
-            PacketQueue::init(slot);
-            slot.assume_init_mut()
-        };
+        // DMA descriptors and buffers. A static, so in AXI SRAM (memory.x),
+        // which the Ethernet DMA can reach; it cannot address DTCM.
+        let queue = cortex_m::singleton!(: PacketQueue<4, 4> = PacketQueue::new())
+            .expect("net::device called twice");
         Ethernet::new(
             queue,
             pins.eth,
@@ -446,12 +423,13 @@ pub mod entropy {
     getrandom::register_custom_getrandom!(fill);
 }
 
-/// zenoh-nostd over embassy-net: TCP links for one zenoh session, the
-/// uplink toward the vessel's router (or, on the bench, a host peer).
+/// zenoh-nostd over embassy-net (D-043): TCP links for one zenoh session at
+/// a time, the uplink toward the vessel's router (or, on the bench, a host
+/// peer).
 /// Written here rather than taken from zenoh-nostd's own embassy platform
 /// crate, which pins an older embassy-net than this firmware's.
 pub mod uplink {
-    use core::cell::Cell;
+    use core::cell::{Cell, UnsafeCell};
     use core::net::SocketAddr;
 
     use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
@@ -469,25 +447,33 @@ pub mod uplink {
     /// zenoh's batch size on this link, and the size of each TCP buffer.
     pub const MTU: usize = 1024;
 
-    type Buffers = (&'static mut [u8; MTU], &'static mut [u8; MTU]);
+    /// One TCP connection's buffers, in a static: a link borrows them for
+    /// as long as it lives, and zenoh-nostd's session resources hold the
+    /// link, so the borrow must not tie the link to anything shorter.
+    struct Slot {
+        rx: UnsafeCell<[u8; MTU]>,
+        tx: UnsafeCell<[u8; MTU]>,
+        in_use: Cell<bool>,
+    }
 
-    /// One TCP connection's worth of buffers: the session opens one link,
-    /// and nothing reconnects yet.
+    /// One TCP connection at a time, reused across reconnects: a link takes
+    /// the buffers and gives them back when it is dropped.
     pub struct TcpLinkManager {
         stack: Stack<'static>,
-        buffers: Cell<Option<Buffers>>,
+        slot: &'static Slot,
     }
 
     impl TcpLinkManager {
         /// Call once: the buffers are a single static, and a second call
         /// panics.
         pub fn new(stack: Stack<'static>) -> Self {
-            let rx = cortex_m::singleton!(: [u8; MTU] = [0; MTU]).unwrap();
-            let tx = cortex_m::singleton!(: [u8; MTU] = [0; MTU]).unwrap();
-            Self {
-                stack,
-                buffers: Cell::new(Some((rx, tx))),
-            }
+            let slot = cortex_m::singleton!(: Slot = Slot {
+                rx: UnsafeCell::new([0; MTU]),
+                tx: UnsafeCell::new([0; MTU]),
+                in_use: Cell::new(false),
+            })
+            .unwrap();
+            Self { stack, slot }
         }
 
         fn endpoint(endpoint: &Endpoint<'_>) -> Result<IpEndpoint, LinkError> {
@@ -500,9 +486,20 @@ pub mod uplink {
             }
         }
 
-        fn socket(&self) -> Result<TcpSocket<'static>, LinkError> {
-            let (rx, tx) = self.buffers.take().ok_or(LinkError::CouldNotConnect)?;
-            Ok(TcpSocket::new(self.stack, rx, tx))
+        fn link(&self) -> Result<TcpLink, LinkError> {
+            let slot = self.slot;
+            if slot.in_use.replace(true) {
+                return Err(LinkError::CouldNotConnect);
+            }
+            // SAFETY: in_use makes this the only borrow of the buffers until
+            // the TcpLink holding it drops, which drops the socket first and
+            // only then clears in_use. Single core, thread mode only: the
+            // Cell is never touched concurrently.
+            let (rx, tx) = unsafe { (&mut *slot.rx.get(), &mut *slot.tx.get()) };
+            Ok(TcpLink {
+                socket: Some(TcpSocket::new(self.stack, rx, tx)),
+                slot,
+            })
         }
     }
 
@@ -514,28 +511,53 @@ pub mod uplink {
 
         async fn connect(&self, endpoint: Endpoint<'_>) -> Result<TcpLink, LinkError> {
             let remote = Self::endpoint(&endpoint)?;
-            let mut socket = self.socket()?;
+            let mut link = self.link()?;
+            let socket = link.socket();
             socket
                 .connect(remote)
                 .await
                 .map_err(|_| LinkError::CouldNotConnect)?;
             socket.set_nagle_enabled(false);
-            Ok(TcpLink(socket))
+            Ok(link)
         }
 
         async fn listen(&self, endpoint: Endpoint<'_>) -> Result<TcpLink, LinkError> {
             let local = Self::endpoint(&endpoint)?;
-            let mut socket = self.socket()?;
+            let mut link = self.link()?;
+            let socket = link.socket();
             socket
                 .accept(local)
                 .await
                 .map_err(|_| LinkError::CouldNotConnect)?;
             socket.set_nagle_enabled(false);
-            Ok(TcpLink(socket))
+            Ok(link)
         }
     }
 
-    pub struct TcpLink(TcpSocket<'static>);
+    pub struct TcpLink {
+        /// Always Some until drop, which takes it to drop it before
+        /// releasing the buffers.
+        socket: Option<TcpSocket<'static>>,
+        slot: &'static Slot,
+    }
+
+    impl TcpLink {
+        fn socket(&mut self) -> &mut TcpSocket<'static> {
+            self.socket.as_mut().expect("socket present until drop")
+        }
+    }
+
+    impl Drop for TcpLink {
+        fn drop(&mut self) {
+            if let Some(mut socket) = self.socket.take() {
+                // RST to the peer if the connection is still up; the stack
+                // forgets the socket when it drops.
+                socket.abort();
+            }
+            self.slot.in_use.set(false);
+        }
+    }
+
     pub struct TcpLinkTx<'a>(TcpWriter<'a>);
     pub struct TcpLinkRx<'a>(TcpReader<'a>);
 
@@ -569,7 +591,7 @@ pub mod uplink {
 
     impl ZLinkTx for TcpLink {
         async fn write_all(&mut self, buf: &[u8]) -> Result<(), LinkError> {
-            write_all(&mut self.0, buf).await
+            write_all(self.socket(), buf).await
         }
     }
     impl ZLinkTx for TcpLinkTx<'_> {
@@ -579,10 +601,10 @@ pub mod uplink {
     }
     impl ZLinkRx for TcpLink {
         async fn read(&mut self, buf: &mut [u8]) -> Result<usize, LinkError> {
-            read(&mut self.0, buf).await
+            read(self.socket(), buf).await
         }
         async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LinkError> {
-            read_exact(&mut self.0, buf).await
+            read_exact(self.socket(), buf).await
         }
     }
     impl ZLinkRx for TcpLinkRx<'_> {
@@ -595,11 +617,11 @@ pub mod uplink {
     }
 
     impl ZLink for TcpLink {
-        type Tx<'a> = TcpLinkTx<'a>;
-        type Rx<'a> = TcpLinkRx<'a>;
+        type Tx<'b> = TcpLinkTx<'b>;
+        type Rx<'b> = TcpLinkRx<'b>;
 
         fn split(&mut self) -> (TcpLinkTx<'_>, TcpLinkRx<'_>) {
-            let (rx, tx) = self.0.split();
+            let (rx, tx) = self.socket().split();
             (TcpLinkTx(tx), TcpLinkRx(rx))
         }
     }

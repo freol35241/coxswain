@@ -190,3 +190,86 @@ pub fn scratch_dir(test: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+// zenoh on the bench network, for the tests that talk to the board over it.
+
+/// The host's end of the bench link (crates/coxswain-conn-h753/src/lib.rs
+/// `net::HOST`), where the board's uplink connects.
+pub const BENCH_ZENOH_ENDPOINT: &str = "tcp/10.10.20.1:7447";
+
+/// `None` (skip) unless `COXSWAIN_H753_ETH` is set as well: a bench with a
+/// probe need not have the board's Ethernet cabled to the host.
+pub fn require_h753_eth(what: &str) -> Option<()> {
+    require_h753(what)?;
+    if std::env::var_os("COXSWAIN_H753_ETH").is_none() {
+        eprintln!(
+            "{what}: skipping; set COXSWAIN_H753_ETH=1 with the board's Ethernet cabled to a \
+             host port that has 10.10.20.1/24."
+        );
+        return None;
+    }
+    Some(())
+}
+
+/// A hermetic zenoh config: no scouting, no gossip, then `pairs`.
+pub fn zenoh_config(pairs: &[(&str, String)]) -> zenoh::Config {
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("scouting/multicast/enabled", "false")
+        .unwrap();
+    config
+        .insert_json5("scouting/gossip/enabled", "false")
+        .unwrap();
+    for (key, value) in pairs {
+        config.insert_json5(key, value).unwrap();
+    }
+    config
+}
+
+/// A zenohd child, killed when dropped, pass or fail.
+pub struct Zenohd(pub std::process::Child);
+
+impl Zenohd {
+    /// Starts zenohd listening on `endpoint` and returns it with a client
+    /// session connected to it, once one connects.
+    pub fn start(endpoint: &str) -> (Self, zenoh::Session) {
+        use zenoh::Wait;
+        let router = Command::new("zenohd")
+            .args(["--listen", endpoint, "--no-multicast-scouting"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Zenohd)
+            .expect("zenohd on PATH (see .devcontainer/postCreate.sh)");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = loop {
+            match zenoh::open(zenoh_client_config(endpoint)).wait() {
+                Ok(session) => break session,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "zenohd never became ready: {e}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+        (router, client)
+    }
+
+    /// Whether it is still running: zenohd exits if it cannot bind.
+    pub fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Zenohd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn zenoh_client_config(endpoint: &str) -> zenoh::Config {
+    zenoh_config(&[
+        ("mode", "\"client\"".into()),
+        ("connect/endpoints", format!("[\"{endpoint}\"]")),
+    ])
+}

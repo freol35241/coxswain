@@ -11,7 +11,7 @@
 //! board's Ethernet is cabled to a host port holding `HOST` below.
 
 mod common;
-use common::{build_h753_bin, require_h753, run_on_h753};
+use common::{build_h753_bin, require_h753_eth, run_on_h753};
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Command;
@@ -29,16 +29,9 @@ const FIRST_HELLO_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[test]
 fn udp_and_ping_over_ethernet_on_nucleo_h753() {
-    let Some(()) = require_h753("h753_net") else {
+    let Some(()) = require_h753_eth("h753_net") else {
         return;
     };
-    if std::env::var_os("COXSWAIN_H753_ETH").is_none() {
-        eprintln!(
-            "h753_net: skipping; set COXSWAIN_H753_ETH=1 with the board's Ethernet cabled to a \
-             host port that has {HOST}/24."
-        );
-        return;
-    }
     let socket = UdpSocket::bind(SocketAddr::from((HOST, PORT)))
         .unwrap_or_else(|e| panic!("bind {HOST}:{PORT}: {e}; does a host port hold {HOST}/24?"));
     socket.set_read_timeout(Some(FIRST_HELLO_TIMEOUT)).unwrap();
