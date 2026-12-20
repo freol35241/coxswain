@@ -30,11 +30,12 @@ use crate::types::{
 /// `pps` input counts as a port. The "hosted" profile allows any port.
 /// `uart5` added alongside `uart4`/`uart7` for the RC receiver link
 /// (D-025): a third UART on the same H753 reference, distinct from the
-/// GNSS and legacy-instrument ports.
+/// GNSS and legacy-instrument ports. `usart3` is the NUCLEO's ST-LINK
+/// virtual COM port, which the HIL bench's actuator link rides (D-047).
 const BOARD_PROFILES: &[(&str, &[&str])] = &[(
     "nucleo-h753zi",
     &[
-        "can1", "can2", "uart4", "uart5", "uart7", "spi1", "eth0", "pps1",
+        "can1", "can2", "uart4", "uart5", "uart7", "usart3", "spi1", "eth0", "pps1",
     ],
 )];
 const BOARD_HOSTED: &str = "hosted";

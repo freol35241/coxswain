@@ -13,6 +13,8 @@ keelson-bus = []
 
 [dependencies]
 coxswain-contract = { path = "../coxswain-contract" }
+# The composed core it runs, shared with the conn node (Phase 8).
+coxswain-core = { path = "../coxswain-core" }
 coxswain-estimator = { path = "../coxswain-estimator" }
 coxswain-guidance = { path = "../coxswain-guidance" }
 coxswain-supervisor = { path = "../coxswain-supervisor" }

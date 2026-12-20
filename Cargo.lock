@@ -362,6 +362,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coxswain-core"
+version = "0.1.0"
+dependencies = [
+ "coxswain-allocation",
+ "coxswain-contract",
+ "coxswain-estimator",
+ "coxswain-guidance",
+ "coxswain-supervisor",
+]
+
+[[package]]
 name = "coxswain-crsf"
 version = "0.1.0"
 
@@ -409,6 +420,7 @@ version = "0.1.0"
 dependencies = [
  "coxswain-allocation",
  "coxswain-contract",
+ "coxswain-core",
  "coxswain-crsf",
  "coxswain-cyphal",
  "coxswain-drivers",

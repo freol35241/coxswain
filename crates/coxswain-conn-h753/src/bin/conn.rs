@@ -101,16 +101,21 @@ use coxswain_conn_h753::boot::{self, hex, reason};
 use coxswain_conn_h753::node::{self, Mode};
 use coxswain_conn_h753::reset::{self, Cause};
 use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
-use coxswain_conn_h753::{clocks, entropy, last_words, net, rtt, watchdog};
+use coxswain_conn_h753::{clocks, entropy, last_words, net, rtt, usart3, watchdog};
 use coxswain_contract::{
-    ArmingState, ConnState, EstimatorHealth, HealthLevel, Measurement, PowerStatus, Timestamp,
-    VesselState,
+    ArmingState, BoundedList, ConnState, EstimatorHealth, HealthLevel, MAX_EFFECTORS, Measurement,
+    PowerStatus, Timestamp, VesselState,
 };
+use coxswain_core::Core;
+use coxswain_drivers::actuator_serial::{ActuatorSerialDriver, PowerReportReader, PwmChannel};
 use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
-use coxswain_drivers::manifest::gnss0183_config;
-use coxswain_estimator::Estimator;
+use coxswain_drivers::manifest::{gnss0183_config, serial_channels};
+use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_manifest::{Bank, BusEntry, BusKind, CompiledManifest, LogLevel, Selection, SocketV4};
-use coxswain_supervisor::{Directive, FailsafeCause, Supervisor};
+use coxswain_supervisor::{Directive, FailsafeCause};
+use embassy_stm32::Peri;
+use embassy_stm32::peripherals::{PD8, PD9, USART3};
+use embassy_stm32::usart::{BufferedUartRx, BufferedUartTx};
 
 const TICK: Duration = Duration::from_millis(100);
 /// One status line a second, on RTT and on the uplink.
@@ -201,6 +206,20 @@ const MEASUREMENT_QUEUE: usize = 32;
 const UDP_BUSES: usize = 2;
 /// The largest datagram taken; an NMEA burst is a few hundred bytes.
 const DATAGRAM_MAX: usize = 1024;
+
+/// Each tick's per-effector physical outputs, from the control loop to the
+/// actuator link, which renders and writes them. Latest wins: the line
+/// rate is the far end's keepalive, so one per tick, never a backlog.
+static OUTPUTS: Signal<CriticalSectionRawMutex, BoundedList<f64, MAX_EFFECTORS>> = Signal::new();
+/// The latest power report from the actuator link, for the next tick.
+static POWER: Signal<CriticalSectionRawMutex, PowerStatus> = Signal::new();
+/// The ST-LINK virtual COM port's pins, for the one actuator link that can
+/// use them (D-047).
+struct Usart3Pins {
+    usart: Peri<'static, USART3>,
+    rx: Peri<'static, PD9>,
+    tx: Peri<'static, PD8>,
+}
 
 /// The latest status, from the control loop to the uplink.
 static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
@@ -492,9 +511,14 @@ async fn main(spawner: Spawner) {
     if let Some(server) = network.and_then(|n| n.ntp) {
         spawner.spawn(sntp_task(stack, server).unwrap());
     }
+    let mut vcp = Some(Usart3Pins {
+        usart: p.USART3,
+        rx: p.PD9,
+        tx: p.PD8,
+    });
     if let Some(m) = manifest.as_ref() {
         for bus in m.buses.iter() {
-            open_bus(&spawner, stack, bus, m);
+            open_bus(&spawner, stack, &mut vcp, bus, m);
         }
     }
 
@@ -507,10 +531,9 @@ async fn main(spawner: Spawner) {
 
     // No manifest, no vessel config: nothing for the supervisor to run on.
     let services = manifest.as_ref().map(|m| {
-        let cfg = node::vessel_config(m, mode);
-        let supervisor = Supervisor::new(&cfg);
-        let watch = ConnWatch::new(supervisor.conn(), supervisor.arming());
-        (Estimator::new(&cfg), supervisor, watch)
+        let core = Core::new(&node::vessel_config(m, mode));
+        let watch = ConnWatch::new(core.conn(), core.arming());
+        (core, watch)
     });
 
     interrupt::UART4.set_priority(Priority::P6);
@@ -526,7 +549,7 @@ async fn net_task(mut runner: Runner<'static, net::Device>) -> ! {
 #[embassy_executor::task]
 async fn control(
     mut wdg: IndependentWatchdog<'static, IWDG1>,
-    mut services: Option<(Estimator, Supervisor, ConnWatch)>,
+    mut services: Option<(Core, ConnWatch)>,
     mode: Mode,
     cause: Cause,
 ) {
@@ -544,10 +567,10 @@ async fn control(
 
         let mut supervision = None;
         let mut fused = None;
-        if let Some((estimator, supervisor, watch)) = services.as_mut() {
+        if let Some((core, watch)) = services.as_mut() {
             // What the buses decoded since the last tick, in arrival order.
             while let Ok(m) = MEASUREMENTS.try_receive() {
-                if let Err(rejection) = estimator.handle(&m)
+                if let Err(rejection) = core.ingest(&m)
                     && !rejection_logged
                 {
                     log!(
@@ -558,16 +581,17 @@ async fn control(
                     rejection_logged = true;
                 }
             }
-            let health = estimator.health(t);
-            let state = estimator.state(t);
-            fused = state;
-            // No power sensing yet: a non-finite voltage is "no report",
-            // which the supervisor treats as no power link.
-            let power = PowerStatus {
-                t,
-                voltage_v: f64::NAN,
-            };
-            let d = supervisor.tick(t, &health, state.as_ref(), &power);
+            // Without an actuator link's reports the core keeps "no
+            // report", which the supervisor treats as no power link.
+            if let Some(power) = POWER.try_take() {
+                core.power(power);
+            }
+            let out = core.tick(t);
+            let (health, d) = (out.health, out.directive);
+            fused = out.state;
+            if let Some(outputs) = out.outputs {
+                OUTPUTS.signal(outputs.values);
+            }
             if mode != Mode::Normal {
                 // Safe mode's promise, checked every tick.
                 assert!(
@@ -833,8 +857,9 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
 fn open_bus(
     spawner: &Spawner,
     stack: Stack<'static>,
+    vcp: &mut Option<Usart3Pins>,
     bus: &'static BusEntry,
-    m: &CompiledManifest,
+    m: &'static CompiledManifest,
 ) {
     let id = bus.id.as_str();
     match bus.kind {
@@ -854,12 +879,125 @@ fn open_bus(
                 id
             ),
         },
+        BusKind::ActuatorUart if bus.port.as_str() == "usart3" => {
+            let channels = serial_channels(m, id);
+            let Some(pins) = vcp.take() else {
+                log!(
+                    Error,
+                    "bus {}: usart3 is taken by another bus; not opened",
+                    id
+                );
+                return;
+            };
+            let tx_buf = cortex_m::singleton!(: [u8; 256] = [0; 256]).unwrap();
+            let rx_buf = cortex_m::singleton!(: [u8; 256] = [0; 256]).unwrap();
+            match usart3::open(pins.usart, pins.rx, pins.tx, bus.rate, tx_buf, rx_buf) {
+                Ok(uart) => {
+                    let (tx, rx) = uart.split();
+                    log!(
+                        Info,
+                        "bus {}: {} channels out on usart3 at {} baud",
+                        id,
+                        channels.len(),
+                        bus.rate
+                    );
+                    spawner.spawn(actuator_tx_task(tx, bus, channels).unwrap());
+                    spawner.spawn(actuator_rx_task(rx, bus).unwrap());
+                }
+                Err(_) => log!(Error, "bus {}: usart3 at {} baud refused", id, bus.rate),
+            }
+        }
         kind => log!(
             Warning,
             "bus {}: kind {:?} is not wired on this firmware yet; not opened",
             id,
             kind
         ),
+    }
+}
+
+/// Writes each tick's outputs as one `$CXOUT` line (coxswain-drivers'
+/// actuator serial backend, as hosted's). The line rate is the far end's
+/// dead-man: when the control loop stops, so do the lines.
+#[embassy_executor::task]
+async fn actuator_tx_task(
+    mut tx: BufferedUartTx<'static>,
+    bus: &'static BusEntry,
+    channels: BoundedList<PwmChannel, MAX_EFFECTORS>,
+) -> ! {
+    use embedded_io_async::Write as _;
+    /// The one line `write_outputs` emits per call.
+    struct Line {
+        buf: [u8; 128],
+        len: usize,
+    }
+    impl ActuatorSink for Line {
+        fn emit(&mut self, frame: OutputFrame<'_>) {
+            if let OutputFrame::Serial(bytes) = frame {
+                let n = bytes.len().min(self.buf.len());
+                self.buf[..n].copy_from_slice(&bytes[..n]);
+                self.len = n;
+            }
+        }
+    }
+    let mut backend = ActuatorSerialDriver::new(channels);
+    let mut failed = false;
+    loop {
+        let values = OUTPUTS.wait().await;
+        let mut line = Line {
+            buf: [0; 128],
+            len: 0,
+        };
+        backend.write_outputs(values.as_slice(), &mut line);
+        if tx.write_all(&line.buf[..line.len]).await.is_err() && !failed {
+            log!(Error, "bus {}: usart3 write failed", bus.id.as_str());
+            failed = true;
+        }
+    }
+}
+
+/// The far end's `$CXPWR` power reports, to the control loop.
+#[embassy_executor::task]
+async fn actuator_rx_task(mut rx: BufferedUartRx<'static>, bus: &'static BusEntry) -> ! {
+    use embedded_io_async::Read as _;
+    let id = bus.id.as_str();
+    let mut reader = PowerReportReader::new();
+    let (mut reports, mut bad) = (0u32, 0u32);
+    let mut buf = [0u8; 64];
+    loop {
+        let Ok(n) = rx.read(&mut buf).await else {
+            continue;
+        };
+        let at = now();
+        for &byte in &buf[..n] {
+            match reader.push(byte, at) {
+                Some(Ok(power)) => {
+                    reports += 1;
+                    if reports == 1 {
+                        log!(
+                            Info,
+                            "bus {}: first power report ({} mV)",
+                            id,
+                            (power.voltage_v * 1000.0) as i32
+                        );
+                    }
+                    POWER.signal(power);
+                }
+                Some(Err(e)) => {
+                    bad += 1;
+                    if bad == 1 || bad.is_multiple_of(100) {
+                        log!(
+                            Warning,
+                            "bus {}: power report rejected ({:?}), {} so far",
+                            id,
+                            e,
+                            bad
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
     }
 }
 

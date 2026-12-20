@@ -1465,9 +1465,16 @@ vessel could use, so the firmware runs the code it would run at sea:
   manifest pins (D-014). The board runs the GNSS-over-0183 driver hosted
   runs, configured from the manifest by the same code (coxswain-drivers'
   `manifest` feature).
-- **Outputs back: next**, over the ST-LINK's virtual COM port (the bench
-  has no USB-UART adapter), with the actuator serial protocol, so the host
-  closes the loop.
+- **Outputs back: the actuator serial protocol over the ST-LINK's virtual
+  COM port** (USART3, port `usart3` in the NUCLEO profile; the bench has
+  no USB-UART adapter). The board's `actuator_uart` bus writes a `$CXOUT`
+  line a tick; the host turns each channel back into thrust or rudder
+  angle, drives the simulated hull with them, and answers with `$CXPWR`
+  power reports, as the actuator MCU would. The board runs the core hosted
+  runs (coxswain-core: estimator, guidance, supervisor, allocation), and
+  the channel table comes from the manifest by the same code
+  (`serial_channels`). The loop is closed in wiring only until the board
+  takes arm and setpoint requests: disarmed, it only ever commands zero.
 - **Judged against thresholds, not bit for bit.** The board and the
   simulated boat run on separate clocks; tests check outcomes (the fused
   state within a bound of the truth, a failsafe that clears). Lockstep,
