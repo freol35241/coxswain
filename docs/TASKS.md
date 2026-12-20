@@ -296,8 +296,11 @@ this before freezing far-end firmware.
       clock (D-044), read on the board by the hosted Observer
       (`tests/h753_keelson.rs`). The node's network and router as manifest
       data, `[conn_node.network]` and `[keelson]` (D-045), and the SNTP
-      clock source (`tests/h753_network.rs`). Open: liveliness tokens
-      (zenoh-nostd has no API); GNSS time.
+      clock source (`tests/h753_network.rs`). `conn_event` from the node,
+      causes named by the watcher hosted uses, moved to
+      coxswain-keelson-wire; events queue across an outage and carry the
+      time they happened. Open: liveliness tokens (zenoh-nostd has no
+      API); GNSS time; network logging.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and

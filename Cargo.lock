@@ -414,6 +414,7 @@ dependencies = [
  "coxswain-estimator",
  "coxswain-guidance",
  "coxswain-keelson",
+ "coxswain-keelson-wire",
  "coxswain-manifest",
  "coxswain-model",
  "coxswain-n2k",
@@ -519,6 +520,7 @@ dependencies = [
 name = "coxswain-xprofile-check"
 version = "0.1.0"
 dependencies = [
+ "coxswain-contract",
  "coxswain-keelson",
  "coxswain-manifest",
  "coxswain-xprofile-scenario",

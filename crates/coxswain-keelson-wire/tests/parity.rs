@@ -10,8 +10,8 @@ use coxswain_contract::{
 use coxswain_keelson::proto::{core as kcore, coxswain as cx, keelson};
 use coxswain_keelson::{Failsafe, IoHealth, SupervisorHealth, health_message};
 use coxswain_keelson_wire::{
-    ClockSource, ClockStatus, ConnNodeHealth, WallTime, Writer, conn_state, entity_health,
-    manifest_info, pubsub_key, seal,
+    ClockSource, ClockStatus, ConnCause, ConnChange, ConnNodeHealth, WallTime, Writer, conn_event,
+    conn_state, entity_health, manifest_info, pubsub_key, seal,
 };
 use coxswain_supervisor::{Directive, FailsafeCause};
 use prost::Message;
@@ -275,5 +275,64 @@ fn a_short_buffer_is_an_error_not_a_panic() {
     for size in 0..full {
         let mut buf = vec![0u8; size];
         assert!(seal(&mut buf, T, |w| entity_health(w, T, &h, &d, &node)).is_err());
+    }
+}
+
+#[test]
+fn conn_event_matches_the_hosted_encoding() {
+    use coxswain_keelson::ConnEventCause as Wire;
+    let causes = [
+        (ConnCause::Granted, Wire::Granted),
+        (ConnCause::Preempted, Wire::Preempted),
+        (ConnCause::Released, Wire::Released),
+        (ConnCause::HandedOver, Wire::HandedOver),
+        (ConnCause::HolderLost, Wire::HolderLost),
+        (ConnCause::Armed, Wire::Armed),
+        (ConnCause::Disarmed, Wire::Disarmed),
+        (ConnCause::Stopped, Wire::Stopped),
+        (ConnCause::Failsafe, Wire::Failsafe),
+    ];
+    let failsafes = [
+        None,
+        Some(FailsafeCause::Stop),
+        Some(FailsafeCause::CriticalVoltage),
+        Some(FailsafeCause::PositionDegraded),
+        Some(FailsafeCause::GeofenceBreach),
+        Some(FailsafeCause::ClaimantLost),
+    ];
+    let holders = [
+        (ConnState::Unheld, None),
+        (ConnState::Held(ClaimantId(2)), Some(ClaimantId(0))),
+        (ConnState::Held(ClaimantId(0)), Some(ClaimantId(700))),
+    ];
+    for (cause, wire) in causes {
+        for failsafe in failsafes {
+            for (conn, previous_holder) in holders {
+                for arming in [ArmingState::Disarmed, ArmingState::Armed] {
+                    let change = ConnChange {
+                        conn,
+                        arming,
+                        previous_holder,
+                        cause,
+                        failsafe,
+                    };
+                    let (held, holder) = match conn {
+                        ConnState::Unheld => (false, 0),
+                        ConnState::Held(id) => (true, u32::from(id.0)),
+                    };
+                    let reference = cx::ConnEventMsg {
+                        held,
+                        holder,
+                        armed: arming == ArmingState::Armed,
+                        had_holder: previous_holder.is_some(),
+                        previous_holder: previous_holder.map_or(0, |id| u32::from(id.0)),
+                        cause: wire as i32,
+                        failsafe: failsafe_wire(failsafe) as i32,
+                    };
+                    let ours = sealed(|w| conn_event(w, &change));
+                    assert_eq!(ours, envelope(reference.encode_to_vec()), "{change:?}");
+                }
+            }
+        }
     }
 }

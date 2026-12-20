@@ -18,12 +18,11 @@ use coxswain_estimator::Estimator;
 use coxswain_guidance::Guidance;
 use coxswain_supervisor::Supervisor;
 
-mod conn_watch;
 pub mod control;
 pub mod mission;
 
-pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use coxswain_estimator::Rejection;
+pub use coxswain_keelson_wire::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use coxswain_supervisor::{
     ArmError, Axes, Axis, ClaimError, Directive, FailsafeCause, HelmError, Input,
 };

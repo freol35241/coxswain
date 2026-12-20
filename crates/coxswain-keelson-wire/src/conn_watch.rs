@@ -1,7 +1,8 @@
 //! Conn changes as events (D-038). `conn_state` is a periodic snapshot; this
 //! compares the supervisor's conn, arming and failsafe cause around every
 //! claimant call, stop report and tick, and names the cause of each change.
-//! The supervisor itself knows nothing of it.
+//! The supervisor itself knows nothing of it. Here, not in the hosted
+//! profile, so the conn node names causes by the same rules.
 
 use coxswain_contract::{ArmingState, ClaimantId, ConnState};
 use coxswain_supervisor::{Directive, FailsafeCause};
