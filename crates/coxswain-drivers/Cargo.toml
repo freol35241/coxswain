@@ -5,11 +5,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+manifest = ["dep:coxswain-manifest"]
+
 [dependencies]
 coxswain-contract = { path = "../coxswain-contract" }
 # Generic-protocol drivers (this crate) consume the parser crates; internal
 # path dep, zero transitive cost (CLAUDE.md: interfaces are adapters).
 coxswain-nmea0183 = { path = "../coxswain-nmea0183" }
+# Optional: driver configs built from the compiled manifest (src/manifest.rs),
+# for the profiles that wire buses from it; no_std with default features.
+coxswain-manifest = { path = "../coxswain-manifest", optional = true }
 coxswain-crsf = { path = "../coxswain-crsf" }
 # The Cyphal actuator backend consumes the Cyphal/CAN transport codec.
 coxswain-cyphal = { path = "../coxswain-cyphal" }

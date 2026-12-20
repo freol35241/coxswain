@@ -148,16 +148,8 @@ impl TelemetryPublisher {
         s: &VesselState,
         source_id: &str,
     ) -> Result<(), Error> {
-        let fix = location_fix(
-            t_wall,
-            s.pose.position.lat_rad,
-            s.pose.position.lon_rad,
-            0.0,
-            ned_cov_to_enu(&s.covariance),
-            foxglove::location_fix::PositionCovarianceType::Approximated,
-        );
+        let (fix, heading) = state_messages(t_wall, s);
         self.put(subject::LOCATION_FIX, source_id, seal(t_wall, &fix))?;
-        let heading = timestamped_float(t_wall, heading_deg(s.pose.heading_rad));
         self.put(
             subject::HEADING_TRUE_NORTH_DEG,
             source_id,
@@ -584,6 +576,24 @@ impl TelemetryPublisher {
 /// The `entity_health` message [`TelemetryPublisher::publish_health`]
 /// publishes. Public so the conn node's no_std encoder
 /// (coxswain-keelson-wire) can be checked byte for byte against it.
+/// The fused state's `location_fix` and `heading_true_north_deg`, as
+/// [`TelemetryPublisher::publish_state`] puts them.
+pub fn state_messages(
+    t_wall: SystemTime,
+    s: &VesselState,
+) -> (foxglove::LocationFix, keelson::TimestampedFloat) {
+    let fix = location_fix(
+        t_wall,
+        s.pose.position.lat_rad,
+        s.pose.position.lon_rad,
+        0.0,
+        ned_cov_to_enu(&s.covariance),
+        foxglove::location_fix::PositionCovarianceType::Approximated,
+    );
+    let heading = timestamped_float(t_wall, heading_deg(s.pose.heading_rad));
+    (fix, heading)
+}
+
 /// `foxglove.Log`, as [`TelemetryPublisher::publish_log`] puts it.
 pub fn log_message(
     logged_at: SystemTime,

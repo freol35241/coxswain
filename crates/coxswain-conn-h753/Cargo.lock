@@ -198,6 +198,7 @@ dependencies = [
  "cortex-m-rt",
  "cortex-m-semihosting",
  "coxswain-contract",
+ "coxswain-drivers",
  "coxswain-estimator",
  "coxswain-keelson-wire",
  "coxswain-manifest",
@@ -226,8 +227,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "coxswain-crsf"
+version = "0.1.0"
+
+[[package]]
 name = "coxswain-cyphal"
 version = "0.1.0"
+
+[[package]]
+name = "coxswain-drivers"
+version = "0.1.0"
+dependencies = [
+ "coxswain-contract",
+ "coxswain-crsf",
+ "coxswain-cyphal",
+ "coxswain-manifest",
+ "coxswain-nmea0183",
+]
 
 [[package]]
 name = "coxswain-estimator"
@@ -277,6 +293,10 @@ dependencies = [
  "libm",
  "nalgebra",
 ]
+
+[[package]]
+name = "coxswain-nmea0183"
+version = "0.1.0"
 
 [[package]]
 name = "coxswain-supervisor"

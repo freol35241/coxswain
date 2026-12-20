@@ -1450,3 +1450,30 @@ telemetry is:
   the record and logs it as a fatal line, so it is said once and goes out
   when the uplink comes up. The record does not survive a power cycle.
 
+## D-047: Hardware in the loop: the bench host plays the boat through the node's own interfaces
+
+Status: accepted (2026-12-20).
+
+The conn node needs sensors before it does anything but fail safe, and the
+bench has none. Rather than a test-only input path, the host simulates the
+boat (coxswain-sim, in real time) and talks to the board over interfaces a
+vessel could use, so the firmware runs the code it would run at sea:
+
+- **Sensors in: NMEA 0183 over UDP**, the `nmea0183_udp` bus kind, on the
+  board's Ethernet. The host sends what the simulated GNSS and heading
+  sensors measure, as GGA and HDT, from its bench address, which the
+  manifest pins (D-014). The board runs the GNSS-over-0183 driver hosted
+  runs, configured from the manifest by the same code (coxswain-drivers'
+  `manifest` feature).
+- **Outputs back: next**, over the ST-LINK's virtual COM port (the bench
+  has no USB-UART adapter), with the actuator serial protocol, so the host
+  closes the loop.
+- **Judged against thresholds, not bit for bit.** The board and the
+  simulated boat run on separate clocks; tests check outcomes (the fused
+  state within a bound of the truth, a failsafe that clears). Lockstep,
+  byte-identical comparison stays the xprofile check's job.
+
+Rejected: feeding measurements over Keelson or the debug probe. Either
+would test a path no vessel uses, and leave the real driver untested on
+the target.
+

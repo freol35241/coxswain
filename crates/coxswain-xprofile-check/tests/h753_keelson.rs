@@ -214,6 +214,21 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
                 .unwrap_or_else(|_| panic!("no uplink-up log line; got {lines:#?}")),
         );
     }
+    // The example's buses: none is one this firmware wires yet, and each
+    // says so, once, between the network line and the first tick.
+    let (bus_lines, lines): (Vec<LogUpdate>, Vec<LogUpdate>) = lines
+        .into_iter()
+        .partition(|l| l.message.starts_with("bus "));
+    let said: Vec<&str> = bus_lines
+        .iter()
+        .map(|l| {
+            assert_eq!(l.level, Level::Warning, "{l:?}");
+            assert!(l.message.ends_with("not opened"), "{l:?}");
+            l.message["bus ".len()..].split(':').next().unwrap()
+        })
+        .collect();
+    let declared: Vec<&str> = manifest.buses.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(said, declared, "{bus_lines:#?}");
     let hash = coxswain_manifest::manifest_hash(&blob);
     let hash8: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
     let got: Vec<(Level, &str)> = lines

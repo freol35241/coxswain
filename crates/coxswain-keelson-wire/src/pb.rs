@@ -9,6 +9,7 @@ pub struct Overflow;
 
 const VARINT: u32 = 0;
 const FIXED32: u32 = 5;
+const FIXED64: u32 = 1;
 const LEN: u32 = 2;
 /// The most bytes a length prefix can take for a buffer under 4 GiB.
 const MAX_LEN_PREFIX: usize = 5;
@@ -88,6 +89,33 @@ impl<'a> Writer<'a> {
         self.tag(field, FIXED32)?;
         for b in v.to_le_bytes() {
             self.byte(b)?;
+        }
+        Ok(())
+    }
+
+    /// double. Omitted at 0.0, as prost omits it.
+    pub fn double(&mut self, field: u32, v: f64) -> Result<(), Overflow> {
+        if v == 0.0 {
+            return Ok(());
+        }
+        self.tag(field, FIXED64)?;
+        for b in v.to_le_bytes() {
+            self.byte(b)?;
+        }
+        Ok(())
+    }
+
+    /// `repeated double`, packed as proto3 packs it. Omitted when empty.
+    pub fn packed_doubles(&mut self, field: u32, v: &[f64]) -> Result<(), Overflow> {
+        if v.is_empty() {
+            return Ok(());
+        }
+        self.tag(field, LEN)?;
+        self.varint(8 * v.len() as u64)?;
+        for x in v {
+            for b in x.to_le_bytes() {
+                self.byte(b)?;
+            }
         }
         Ok(())
     }

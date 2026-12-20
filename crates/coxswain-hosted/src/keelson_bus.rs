@@ -13,7 +13,7 @@ use coxswain_keelson::{
 };
 use coxswain_manifest::{BusKind, CompiledManifest};
 
-use crate::{NMEA0183_FALLBACK_STD_M, NMEA0183_HEADING_STD_RAD};
+use coxswain_drivers::manifest::{NMEA0183_FALLBACK_STD_M, NMEA0183_HEADING_STD_RAD};
 
 /// Placeholder 1-sigma yaw-rate std, rad/s, for a keelson bus value with no
 /// fresh accuracy. No real IMU driver exists yet to copy a default from, so

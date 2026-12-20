@@ -28,6 +28,8 @@ use coxswain_contract::Timestamp;
 pub mod actuator_serial;
 pub mod cyphal_actuator;
 pub mod gnss0183;
+#[cfg(feature = "manifest")]
+pub mod manifest;
 pub mod output;
 pub mod rc;
 

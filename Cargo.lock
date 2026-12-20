@@ -376,6 +376,7 @@ dependencies = [
  "coxswain-contract",
  "coxswain-crsf",
  "coxswain-cyphal",
+ "coxswain-manifest",
  "coxswain-nmea0183",
 ]
 
@@ -418,7 +419,6 @@ dependencies = [
  "coxswain-manifest",
  "coxswain-model",
  "coxswain-n2k",
- "coxswain-nmea0183",
  "coxswain-replay",
  "coxswain-sim",
  "coxswain-supervisor",
@@ -521,8 +521,10 @@ name = "coxswain-xprofile-check"
 version = "0.1.0"
 dependencies = [
  "coxswain-contract",
+ "coxswain-drivers",
  "coxswain-keelson",
  "coxswain-manifest",
+ "coxswain-sim",
  "coxswain-xprofile-scenario",
  "prost",
  "zenoh",

@@ -26,7 +26,8 @@ use coxswain_crsf::{FrameReader, ParseOutcome};
 use coxswain_cyphal::{NodeId, Priority, SubjectId};
 use coxswain_drivers::actuator_serial::{ActuatorSerialDriver, PowerReportReader, PwmChannel};
 use coxswain_drivers::cyphal_actuator::{CyphalActuatorBackend, CyphalEffector, CyphalReport};
-use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
+use coxswain_drivers::gnss0183::Gnss0183Driver;
+use coxswain_drivers::manifest::gnss0183_config;
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_drivers::rc::{self, RcAdapter};
 use coxswain_hosted::control::{self, Control, Station};
@@ -36,9 +37,8 @@ use coxswain_keelson::rpc::Caller;
 use coxswain_keelson::{
     CommandServer, ConnEventCause, EmergencyLatch, Event, Failsafe, Presence, TelemetryPublisher,
 };
-use coxswain_manifest::{BusKind, ChecksumMode, EffectorOutput, Nmea0183Quirks, SensorEntry};
+use coxswain_manifest::{BusKind, EffectorOutput, SensorEntry};
 use coxswain_n2k::{DecodeError, FastPacketAssembler, Outcome};
-use coxswain_nmea0183::Quirks as Nmea0183ParserQuirks;
 use coxswain_sim::{GnssModel, HeadingModel, Simulator, YawRateModel};
 use zenoh::Wait;
 
@@ -65,13 +65,6 @@ const HEADING_STD_DEG: f64 = 0.5;
 const YAW_RATE_RATE_HZ: f64 = 20.0;
 const YAW_RATE_STD_RADPS: f64 = 0.005;
 const SIM_SEED: u64 = 1;
-
-// Real-serial GNSS-over-0183 defaults: GGA carries no quality figure worth
-// trusting beyond HDOP (see coxswain-drivers::gnss0183's own crude-and-
-// known-to-be-crude doc comment), and HDT carries none at all, so both fall
-// back to a fixed std when the manifest declares nothing more specific.
-const NMEA0183_FALLBACK_STD_M: f64 = 25.0;
-const NMEA0183_HEADING_STD_RAD: f64 = 0.02;
 
 const USAGE: &str = "usage: coxswain-hosted --manifest <blob.cxmanifest> --pubkey <hex-or-file> \
                      [--connect <endpoint>] [--listen <endpoint>] [--sim] \
@@ -331,95 +324,6 @@ fn open_recorder(dir: Option<&str>, bus_id: &str) -> Option<recorder::BusRecorde
             );
             None
         }
-    }
-}
-
-/// Which sensors on `bus_id` this profile's only 0183-bus driver serves.
-/// Driver strings are not resolved at compile (schema doc); this is where
-/// "nmea0183" gets resolved, at boot. `None` if the bus has no such sensor.
-struct Nmea0183Wiring {
-    position_sensor: SensorId,
-    heading_sensor: SensorId,
-    filter: gnss0183::AcceptFilter,
-}
-
-fn nmea0183_wiring(bus_id: &str, sensors: &[SensorEntry]) -> Option<Nmea0183Wiring> {
-    let (mut position, mut heading, mut quirks) = (None, None, None);
-    for s in sensors
-        .iter()
-        .filter(|s| s.bus.as_str() == bus_id && s.driver.as_str() == "nmea0183")
-    {
-        match s.role {
-            SensorRole::Gnss => position = Some(s.id),
-            SensorRole::Heading => heading = Some(s.id),
-            _ => {}
-        }
-        quirks = quirks.or(s.nmea0183);
-    }
-    // Whichever side is absent falls back to the other's id: a bus with no
-    // sensor declared for that role never produces the matching sentence
-    // (GGA vs. HDT), so the placeholder id is never actually attributed.
-    match (position, heading) {
-        (None, None) => None,
-        (Some(p), h) => Some(Nmea0183Wiring {
-            position_sensor: p,
-            heading_sensor: h.unwrap_or(p),
-            filter: build_filter(quirks),
-        }),
-        (None, Some(h)) => Some(Nmea0183Wiring {
-            position_sensor: h,
-            heading_sensor: h,
-            filter: build_filter(quirks),
-        }),
-    }
-}
-
-/// Translates the manifest's raw talker/sentence strings (carried opaque by
-/// the compiler; the schema doc says resolution is the driver layer's job)
-/// into `gnss0183::AcceptFilter`. An unrecognized sentence name is dropped
-/// rather than rejected: this driver only understands GGA/RMC/HDT/VTG, and a
-/// filter entry that can never match anything would silently starve it
-/// rather than failing loudly, so an unknown name is treated the same as
-/// "not listed" (accept everything on that axis).
-fn build_filter(quirks: Option<Nmea0183Quirks>) -> gnss0183::AcceptFilter {
-    let mut filter = gnss0183::AcceptFilter::default();
-    let Some(q) = quirks else { return filter };
-    for t in q.talkers.iter() {
-        let bytes = t.as_str().as_bytes();
-        if bytes.len() == 2 {
-            let _ = filter.talkers.push([bytes[0], bytes[1]]);
-        }
-    }
-    for s in q.sentences.iter() {
-        let kind = match s.as_str() {
-            "GGA" => Some(gnss0183::SentenceKind::Gga),
-            "RMC" => Some(gnss0183::SentenceKind::Rmc),
-            "HDT" => Some(gnss0183::SentenceKind::Hdt),
-            "VTG" => Some(gnss0183::SentenceKind::Vtg),
-            "GST" => Some(gnss0183::SentenceKind::Gst),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            let _ = filter.sentences.push(kind);
-        }
-    }
-    filter
-}
-
-/// Builds a `Gnss0183Driver`'s `Config` from one bus's wiring and checksum
-/// mode. Shared by the uart and udp bring-up blocks below: same driver,
-/// same sentence set, only the transport underneath differs.
-fn gnss0183_config(wiring: &Nmea0183Wiring, checksum: ChecksumMode) -> gnss0183::Config {
-    gnss0183::Config {
-        position_sensor: wiring.position_sensor,
-        heading_sensor: wiring.heading_sensor,
-        uere_m: gnss0183::DEFAULT_UERE_M,
-        fallback_std_m: NMEA0183_FALLBACK_STD_M,
-        heading_std_rad: NMEA0183_HEADING_STD_RAD,
-        filter: wiring.filter,
-        quirks: Nmea0183ParserQuirks {
-            checksum_required: matches!(checksum, ChecksumMode::Required),
-        },
     }
 }
 
@@ -873,8 +777,7 @@ fn run() -> Result<(), String> {
     // silently feeding the estimator synthetic fixes alongside (or instead
     // of) the real ones.
     let udp_gnss_wired = manifest.buses.iter().any(|b| {
-        b.kind == BusKind::Nmea0183Udp
-            && nmea0183_wiring(b.id.as_str(), manifest.sensors.as_slice()).is_some()
+        b.kind == BusKind::Nmea0183Udp && gnss0183_config(b, manifest.sensors.as_slice()).is_some()
     });
     // A keelson bus carrying sensors or effectors is real I/O in the same
     // sense (D-034), on a build that can wire it. Without the feature such a
@@ -1148,7 +1051,7 @@ fn run() -> Result<(), String> {
         let Some(&path) = port_map.get(bus.id.as_str()) else {
             continue;
         };
-        let Some(wiring) = nmea0183_wiring(bus.id.as_str(), manifest.sensors.as_slice()) else {
+        let Some(gnss_config) = gnss0183_config(bus, manifest.sensors.as_slice()) else {
             log!(
                 Warning,
                 "bus {:?} mapped but no sensor on it uses driver \"nmea0183\"; \
@@ -1160,7 +1063,7 @@ fn run() -> Result<(), String> {
         let port = serial::open_serial(path, bus.rate).map_err(|e| format!("{path}: {e}"))?;
         let rx = spawn_byte_reader(port, boot);
         nmea0183_links.push(Nmea0183Link {
-            driver: Gnss0183Driver::new(gnss0183_config(&wiring, bus.checksum)),
+            driver: Gnss0183Driver::new(gnss_config),
             rx,
             recorder: open_recorder(record_dir, bus.id.as_str()),
         });
@@ -1175,7 +1078,7 @@ fn run() -> Result<(), String> {
         if bus.kind != BusKind::Nmea0183Udp {
             continue;
         }
-        let Some(wiring) = nmea0183_wiring(bus.id.as_str(), manifest.sensors.as_slice()) else {
+        let Some(gnss_config) = gnss0183_config(bus, manifest.sensors.as_slice()) else {
             continue; // e.g. example's ais_udp: role "ais" only, no gnss/heading
         };
         // D-014's invariant this driver leans on: an unpinned bus caps
@@ -1194,8 +1097,8 @@ fn run() -> Result<(), String> {
                 .find(|s| s.id == id)
                 .map(|s| s.license)
         };
-        let position_license = sensor_license(wiring.position_sensor);
-        let heading_license = sensor_license(wiring.heading_sensor);
+        let position_license = sensor_license(gnss_config.position_sensor);
+        let heading_license = sensor_license(gnss_config.heading_sensor);
         debug_assert!(
             bus.source_ip.is_some() || position_license != Some(License::InnerLoop),
             "bus {:?} is unpinned but its position sensor is inner_loop; compile-time \
@@ -1215,7 +1118,7 @@ fn run() -> Result<(), String> {
                 let rx =
                     udp::spawn_reader(socket, boot, bus.source_ip, bus.id.as_str().to_string());
                 nmea0183_links.push(Nmea0183Link {
-                    driver: Gnss0183Driver::new(gnss0183_config(&wiring, bus.checksum)),
+                    driver: Gnss0183Driver::new(gnss_config),
                     rx,
                     recorder: open_recorder(record_dir, bus.id.as_str()),
                 });

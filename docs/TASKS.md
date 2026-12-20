@@ -313,6 +313,13 @@ this before freezing far-end firmware.
       H7 (fed over a test harness), byte-identical supervisor decisions.
       Started: `coxswain-conn-h753` runs the xprofile scenario on the board and
       `coxswain-xprofile-check` diffs it (opt-in, COXSWAIN_H753_PROBE=1).
+      Hardware in the loop (D-047): the host simulates the boat and sends
+      its GNSS and heading as NMEA 0183 over UDP to the board's
+      `nmea0183_udp` bus; the estimator comes up, the position failsafe
+      clears and the fused state the board publishes is where the
+      simulated boat is (`tests/h753_sensors.rs`, tests/hil.toml). Next:
+      outputs back over the ST-LINK virtual COM port to close the loop;
+      GNSS time from the simulated sentences.
 - [ ] Direct PWM output backend (bus kind "pwm") on H7 timer pins: safe timer
       defaults backed by the hardware watchdog; the hosted profile continues
       to refuse this bus kind at boot (D-027). After a watchdog reset the
