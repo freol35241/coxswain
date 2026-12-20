@@ -49,7 +49,7 @@ async fn main(spawner: Spawner) {
         tx_d1: p.PB13,
     });
     let resources = cortex_m::singleton!(: StackResources<2> = StackResources::new()).unwrap();
-    let (stack, runner) = embassy_net::new(device, net::config(), resources, net::seed());
+    let (stack, runner) = embassy_net::new(device, net::config(None), resources, net::seed());
     spawner.spawn(net_task(runner).unwrap());
 
     stack.wait_link_up().await;

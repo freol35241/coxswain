@@ -73,7 +73,7 @@ fn uplink_survives_a_router_restart_without_delaying_ticks() {
 
     let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
     let key = keys::pubsub_key(
-        manifest.keelson_base_path.as_str(),
+        manifest.keelson.base_path.as_str(),
         manifest.vessel_id.as_str(),
         subject::CONN_STATE,
         COXSWAIN,

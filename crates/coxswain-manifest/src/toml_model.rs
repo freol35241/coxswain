@@ -10,6 +10,9 @@ use serde::Deserialize;
 pub struct ManifestToml {
     pub manifest: MetaToml,
     pub conn_node: ConnNodeToml,
+    /// The Keelson adapter (D-045), optional: every field has a default.
+    #[serde(default)]
+    pub keelson: Option<KeelsonToml>,
     /// The body frame's reference point (D-033), optional: a vessel need not
     /// declare it. Parsed and discarded, like `[manifest].author`/`date`.
     #[allow(dead_code)]
@@ -38,9 +41,6 @@ pub struct ManifestToml {
 pub struct MetaToml {
     pub schema_version: u16,
     pub vessel_id: String,
-    /// Keelson base path, the first chunks of every key (D-038); defaults
-    /// to `keelson`.
-    pub keelson_base_path: Option<String>,
     pub name: String,
     pub revision: u32,
     // Audit-trail fields; not compiled into the blob.
@@ -57,6 +57,29 @@ pub struct ConnNodeToml {
     pub watchdog_ms: u32,
     /// Required, no default: declaring the promise is the point (D-034).
     pub self_sufficient: bool,
+    /// The board's own IP stack (D-045); absent on hosted and on a board
+    /// left at its factory address.
+    #[serde(default)]
+    pub network: Option<NetworkToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkToml {
+    /// `a.b.c.d/prefix`.
+    pub address: String,
+    pub gateway: Option<String>,
+    /// `a.b.c.d` or `a.b.c.d:port`.
+    pub ntp: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeelsonToml {
+    /// The first chunks of every key (D-038); defaults to `keelson`.
+    pub base_path: Option<String>,
+    /// The zenoh endpoint to connect to, e.g. `tcp/10.0.0.1:7447`.
+    pub connect: Option<String>,
 }
 
 /// The body frame's named reference point (D-033): a descriptive label, e.g.

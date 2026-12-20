@@ -71,7 +71,7 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
 
     let blob = blob(EXAMPLE);
     let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
-    let base = manifest.keelson_base_path.as_str().to_string();
+    let base = manifest.keelson.base_path.as_str().to_string();
     let entity = manifest.vessel_id.as_str().to_string();
 
     let dir = scratch_dir("h753_keelson");

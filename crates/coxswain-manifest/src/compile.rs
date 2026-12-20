@@ -22,8 +22,8 @@ use crate::toml_model::{
 use crate::types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
     CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,
-    Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry, RcEntry, SCHEMA_VERSION,
-    SensorEntry, StationEntry,
+    KeelsonEntry, NetworkEntry, Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry,
+    RcEntry, SCHEMA_VERSION, SensorEntry, SocketV4, StationEntry,
 };
 
 /// Board profiles (D-016): the ports a manifest may reference. A sensor's
@@ -91,11 +91,27 @@ const WATCHDOG_MAX_MS: u32 = 32_768;
 #[derive(Debug, PartialEq)]
 pub enum ValidateError {
     UnsupportedSchemaVersion(u16),
-    /// `[manifest].keelson_base_path` would not make a well-formed key
-    /// prefix: empty, an empty or `@` chunk, or a zenoh special character
-    /// (D-038).
+    /// `[keelson].base_path` would not make a well-formed key prefix:
+    /// empty, an empty or `@` chunk, or a zenoh special character (D-038).
     KeelsonBasePathInvalid {
         base_path: String,
+    },
+    /// `[keelson].connect` is not an endpoint (D-045): `why` says how.
+    KeelsonConnectInvalid {
+        connect: String,
+        why: &'static str,
+    },
+    /// `[conn_node.network]` is declared but `[keelson].connect` is not:
+    /// the node would have a network and nowhere to publish.
+    KeelsonConnectRequired,
+    /// `[conn_node.network]` on the hosted profile, where the OS owns the
+    /// network.
+    NetworkOnHosted,
+    /// A `[conn_node.network]` field does not parse or is not usable.
+    NetworkInvalid {
+        field: &'static str,
+        value: String,
+        why: &'static str,
     },
     UnknownBoard(String),
     /// `conn_node.watchdog_ms` is not longer than the control tick, or longer
@@ -361,10 +377,25 @@ pub enum ValidateError {
 impl std::fmt::Display for ValidateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::KeelsonConnectInvalid { connect, why } => {
+                write!(f, "keelson.connect {connect:?}: {why}")
+            }
+            Self::KeelsonConnectRequired => write!(
+                f,
+                "[conn_node.network] is declared, so keelson.connect is required: the router \
+                 the node publishes to"
+            ),
+            Self::NetworkOnHosted => write!(
+                f,
+                "[conn_node.network] on board \"hosted\": the OS owns the network there"
+            ),
+            Self::NetworkInvalid { field, value, why } => {
+                write!(f, "conn_node.network.{field} = {value:?}: {why}")
+            }
             Self::KeelsonBasePathInvalid { base_path } => {
                 write!(
                     f,
-                    "manifest.keelson_base_path {base_path:?} is not a valid key prefix: \
+                    "keelson.base_path {base_path:?} is not a valid key prefix: \
                      non-empty chunks separated by '/', none starting with '@', and none of \
                      '*', '$', '?', '#'"
                 )
@@ -748,6 +779,181 @@ fn valid_base_path(base_path: &str) -> bool {
     base_path.split('/').all(|chunk| {
         !chunk.is_empty() && !chunk.starts_with('@') && !chunk.contains(['*', '$', '?', '#'])
     })
+}
+
+fn build_keelson(m: &ManifestToml) -> Result<KeelsonEntry, ValidateError> {
+    let section = m.keelson.as_ref();
+    let base_path = section
+        .and_then(|k| k.base_path.as_deref())
+        .unwrap_or(KEELSON_BASE_PATH_DEFAULT);
+    if !valid_base_path(base_path) {
+        return Err(ValidateError::KeelsonBasePathInvalid {
+            base_path: base_path.to_string(),
+        });
+    }
+    let connect = match section.and_then(|k| k.connect.as_deref()) {
+        None => None,
+        Some(connect) => {
+            let invalid = |why| ValidateError::KeelsonConnectInvalid {
+                connect: connect.to_string(),
+                why,
+            };
+            // zenoh's `<protocol>/<address>`; the address is the
+            // protocol's business, checked further only where the conn
+            // node dials it (build_network).
+            match connect.split_once('/') {
+                Some((proto, addr))
+                    if !proto.is_empty()
+                        && proto.bytes().all(|b| b.is_ascii_lowercase())
+                        && !addr.is_empty() => {}
+                _ => return Err(invalid("not a zenoh endpoint <protocol>/<address>")),
+            }
+            Some(FixedStr32::new(connect).ok_or_else(|| invalid("longer than 32 bytes"))?)
+        }
+    };
+    Ok(KeelsonEntry {
+        base_path: fx("keelson.base_path", base_path)?,
+        connect,
+    })
+}
+
+/// `a.b.c.d`, decimal, no leading zeros beyond a lone `0`.
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for byte in &mut out {
+        let part = parts.next()?;
+        if part.is_empty()
+            || part.len() > 3
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        *byte = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// `a.b.c.d:port`, or `a.b.c.d` with `default_port`.
+fn parse_socket(s: &str, default_port: Option<u16>) -> Option<SocketV4> {
+    let (ip, port) = match s.split_once(':') {
+        Some((ip, port)) => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (ip, port.parse().ok().filter(|&p| p != 0)?)
+        }
+        None => (s, default_port?),
+    };
+    Some(SocketV4 {
+        ip: parse_ipv4(ip)?,
+        port,
+    })
+}
+
+const NTP_PORT: u16 = 123;
+
+fn build_network(
+    m: &ManifestToml,
+    connect: Option<&str>,
+) -> Result<Option<NetworkEntry>, ValidateError> {
+    let Some(net) = m.conn_node.network.as_ref() else {
+        return Ok(None);
+    };
+    if m.conn_node.board == BOARD_HOSTED {
+        return Err(ValidateError::NetworkOnHosted);
+    }
+    let invalid = |field, value: &str, why| ValidateError::NetworkInvalid {
+        field,
+        value: value.to_string(),
+        why,
+    };
+
+    let (address, prefix_len) = net
+        .address
+        .split_once('/')
+        .and_then(|(ip, len)| Some((parse_ipv4(ip)?, len.parse::<u8>().ok()?)))
+        .ok_or_else(|| invalid("address", &net.address, "not a.b.c.d/prefix"))?;
+    if !(8..=30).contains(&prefix_len) {
+        return Err(invalid(
+            "address",
+            &net.address,
+            "prefix must be 8 to 30: room for a host and a server",
+        ));
+    }
+    let mask = u32::MAX << (32 - prefix_len);
+    let subnet = |ip: [u8; 4]| u32::from_be_bytes(ip) & mask;
+    let host = |ip: [u8; 4]| u32::from_be_bytes(ip) & !mask;
+    if host(address) == 0 || host(address) == !mask {
+        return Err(invalid(
+            "address",
+            &net.address,
+            "the subnet's network or broadcast address",
+        ));
+    }
+    let on_subnet = |ip: [u8; 4]| {
+        subnet(ip) == subnet(address) && host(ip) != 0 && host(ip) != !mask && ip != address
+    };
+
+    let gateway = match net.gateway.as_deref() {
+        None => None,
+        Some(g) => {
+            let ip = parse_ipv4(g).ok_or_else(|| invalid("gateway", g, "not a.b.c.d"))?;
+            if !on_subnet(ip) {
+                return Err(invalid(
+                    "gateway",
+                    g,
+                    "not another host on the node's subnet",
+                ));
+            }
+            Some(ip)
+        }
+    };
+    // A server is reachable on the subnet, or anywhere but the node's own
+    // address and subnet edges through a gateway.
+    let reachable = |ip: [u8; 4]| {
+        on_subnet(ip) || (gateway.is_some() && subnet(ip) != subnet(address) && ip != [0; 4])
+    };
+
+    let ntp = match net.ntp.as_deref() {
+        None => None,
+        Some(s) => {
+            let socket = parse_socket(s, Some(NTP_PORT))
+                .ok_or_else(|| invalid("ntp", s, "not a.b.c.d or a.b.c.d:port"))?;
+            if !reachable(socket.ip) {
+                return Err(invalid(
+                    "ntp",
+                    s,
+                    "not on the node's subnet and no gateway leads off it",
+                ));
+            }
+            Some(socket)
+        }
+    };
+
+    // The node dials the router itself: a TCP endpoint it can reach.
+    let connect = connect.ok_or(ValidateError::KeelsonConnectRequired)?;
+    let router = connect
+        .strip_prefix("tcp/")
+        .and_then(|addr| parse_socket(addr, None))
+        .ok_or_else(|| ValidateError::KeelsonConnectInvalid {
+            connect: connect.to_string(),
+            why: "the conn node dials tcp/<a.b.c.d>:<port> (no resolver, TCP only)",
+        })?;
+    if !reachable(router.ip) {
+        return Err(ValidateError::KeelsonConnectInvalid {
+            connect: connect.to_string(),
+            why: "not on the conn node's subnet and no gateway leads off it",
+        });
+    }
+
+    Ok(Some(NetworkEntry {
+        address,
+        prefix_len,
+        gateway,
+        ntp,
+    }))
 }
 
 fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
@@ -1162,27 +1368,20 @@ fn build(m: &ManifestToml) -> Result<CompiledManifest, ValidateError> {
     let rc = build_rc(m.rc.as_ref(), &bus_by_id, &claimant_ids)?;
     let stations = stations(m)?;
     let helm = build_helm(m)?;
-    let base_path = m
-        .manifest
-        .keelson_base_path
-        .as_deref()
-        .unwrap_or(KEELSON_BASE_PATH_DEFAULT);
-    if !valid_base_path(base_path) {
-        return Err(ValidateError::KeelsonBasePathInvalid {
-            base_path: base_path.to_string(),
-        });
-    }
+    let keelson = build_keelson(m)?;
+    let network = build_network(m, keelson.connect.as_ref().map(FixedStr32::as_str))?;
 
     Ok(CompiledManifest {
         schema_version: m.manifest.schema_version,
         vessel_id: fx("manifest.vessel_id", &m.manifest.vessel_id)?,
-        keelson_base_path: fx("manifest.keelson_base_path", base_path)?,
+        keelson,
         name: fx("manifest.name", &m.manifest.name)?,
         revision: m.manifest.revision,
         conn_node: ConnNodeEntry {
             board: fx("conn_node.board", board)?,
             watchdog_ms: m.conn_node.watchdog_ms,
             self_sufficient: m.conn_node.self_sufficient,
+            network,
         },
         config: VesselConfig {
             sensors: sensor_configs,

@@ -1371,8 +1371,8 @@ clock, in the binding, read only where telemetry is stamped.
   configurable is whether there is an NTP server and where: manifest data,
   next to the router endpoint (not yet).
 
-Sources so far: none (unsynced only). NTP comes with the network settings
-in the manifest; GNSS with the sensor drivers.
+Sources so far: SNTP, from the manifest's `[conn_node.network] ntp`
+(D-045). GNSS comes with the sensor drivers.
 
 The same change puts Keelson on the conn node (coxswain-keelson-wire): the
 hosted vessel's `entity_health`, `conn_state` and `manifest`, byte for byte
@@ -1380,3 +1380,32 @@ as coxswain-keelson encodes them (tests/parity.rs), without a heap or a
 protobuf runtime. **Known gap:** no liveliness tokens (Keelson 0.6 §5.1,
 §5.2), since zenoh-nostd cannot declare them yet. Subscribers by key get
 everything; discovery by liveliness does not see the node.
+
+## D-045: Network settings: the node's in `[conn_node.network]`, the adapter's in `[keelson]`
+
+Status: accepted (2026-12-19). Manifest schema 12 -> 13.
+
+The H7 conn node has no OS to configure its network, so the manifest does.
+Two kinds of setting were in play, and they go to two places:
+
+- **`[conn_node.network]`: the board's own IP stack.** `address` (IPv4 and
+  prefix), `gateway`, and `ntp` (the SNTP server for the wall clock,
+  D-044). They exist without Keelson. Literal addresses only: the node has
+  no resolver. Refused on `board = "hosted"`, where the OS owns all of it.
+- **`[keelson]`: the Keelson adapter, for every profile.** `base_path`,
+  moved here from `[manifest] keelson_base_path` (D-038), and `connect`,
+  the zenoh router. Hosted uses `connect` unless `--connect` overrides it,
+  so existing deployments keep their flag. A conn node with
+  `[conn_node.network]` dials it, so there the compiler requires it, as
+  `tcp/<a.b.c.d>:<port>`.
+- **Checked as a whole.** The gateway must be on the subnet; the router and
+  the NTP server on it, or reachable through a gateway. A typo is a compile
+  error, not a board that boots and is never heard from.
+- **Factory network.** A board whose manifest has no `[conn_node.network]`,
+  or that has no manifest at all, is at 10.10.20.2/24 and dials
+  tcp/10.10.20.1:7447, the bench's addresses. An uncommissioned or safe-mode
+  board stays findable, as equipment with a factory default IP is.
+
+Rejected: one `[conn_node.network]` holding the router too. The router is
+the Keelson adapter's, which hosted has as well; putting it under the conn
+node would have made a second, H7-only place for adapter settings.

@@ -9,12 +9,14 @@
 //! everything at thread level: the network stack and the zenoh uplink
 //! (D-043) can be slow, dead or reconnecting without delaying a tick. The
 //! loop hands the uplink its status through a `Signal`, which overwrites
-//! and never waits. The uplink connects to the bench router endpoint and,
-//! once a second, publishes Keelson telemetry as a hosted vessel does
+//! and never waits. The board's address and router come from the manifest
+//! (D-045), or are the factory ones. The uplink connects to the router
+//! and, once a second, publishes Keelson telemetry as a hosted vessel does
 //! (`entity_health`, `conn_state`, `manifest`, coxswain-keelson-wire),
-//! stamped by the node's wall clock (D-044). On any failure it drops the
-//! session and reconnects with backoff. With no manifest there is no vessel
-//! identity, so it publishes a text status instead.
+//! stamped by the node's wall clock (D-044), which an SNTP task keeps
+//! synced when the manifest names a server. On any failure the uplink
+//! drops the session and reconnects with backoff. With no manifest there
+//! is no vessel identity, so it publishes a text status instead.
 //!
 //! Safe mode (no valid manifest, or the last reset was the watchdog's)
 //! never grants the conn to autonomy (D-013). With no manifest there is no
@@ -50,20 +52,23 @@
 #![no_std]
 #![no_main]
 
+use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use cortex_m_semihosting::debug;
-use coxswain_keelson_wire::{self as keelson, WallClock};
+use coxswain_keelson_wire::{self as keelson, ClockSource, WallClock, sntp};
 use defmt::println;
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_futures::select::select;
-use embassy_net::{Runner, Stack, StackResources};
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::{ConfigV4, IpAddress, IpEndpoint, Ipv4Address, Runner, Stack, StackResources};
 use embassy_stm32::interrupt::{self, InterruptExt, Priority};
 use embassy_stm32::peripherals::IWDG1;
 use embassy_stm32::wdg::IndependentWatchdog;
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
 use zenoh_nostd::session::zenoh;
 use zenoh_nostd::session::{Endpoint, Session};
 use {defmt_rtt as _, panic_probe as _};
@@ -77,16 +82,19 @@ use coxswain_contract::{
     ArmingState, ConnState, EstimatorHealth, HealthLevel, PowerStatus, Timestamp,
 };
 use coxswain_estimator::Estimator;
-use coxswain_manifest::{Bank, CompiledManifest, Selection};
+use coxswain_manifest::{Bank, CompiledManifest, Selection, SocketV4};
 use coxswain_supervisor::{Directive, FailsafeCause, Supervisor};
 
 const TICK: Duration = Duration::from_millis(100);
 /// One status line a second, on RTT and on the uplink.
 const REPORT_EVERY: u32 = 10;
 
-/// The bench router (net::HOST). Not yet manifest data: where the vessel's
-/// router is belongs in the manifest once the H7 joins a real network.
-const UPLINK_ENDPOINT: &str = "tcp/10.10.20.1:7447";
+/// SNTP (D-044): poll once a minute and a bit (the RFC 4330 minimum is
+/// 15 s; once a minute keeps holdover far away), and retry sooner while
+/// the server is not answering.
+const SNTP_POLL: Duration = Duration::from_secs(64);
+const SNTP_RETRY: Duration = Duration::from_secs(4);
+const SNTP_TIMEOUT: Duration = Duration::from_secs(2);
 /// With no manifest there is no vessel identity to publish Keelson under:
 /// an uncommissioned board says only this text status, here.
 const STATUS_KEY: &str = "coxswain/h753/status";
@@ -104,6 +112,11 @@ unsafe fn UART4() {
     // SAFETY: UART4 is reserved for CONTROL and nothing else enables it.
     unsafe { CONTROL.on_interrupt() }
 }
+
+/// The node's wall clock (D-044): set by the SNTP task, read by the uplink
+/// to stamp telemetry. Never by the control loop.
+static CLOCK: Mutex<CriticalSectionRawMutex, RefCell<WallClock>> =
+    Mutex::new(RefCell::new(WallClock::new()));
 
 /// The latest status, from the control loop to the uplink.
 static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
@@ -227,7 +240,7 @@ async fn main(spawner: Spawner) {
     let manifest: &'static Option<CompiledManifest> = manifest;
     let identity = match (selection, manifest.as_ref()) {
         (Selection::Active { hash, .. }, Some(m)) => Some(Identity {
-            base_path: m.keelson_base_path.as_str(),
+            base_path: m.keelson.base_path.as_str(),
             entity_id: m.vessel_id.as_str(),
             hash,
             revision: m.revision,
@@ -253,10 +266,38 @@ async fn main(spawner: Spawner) {
         tx_d0: p.PG13,
         tx_d1: p.PB13,
     });
+    // D-045: the manifest's network, with the router it names; without
+    // one, the factory network and router.
+    let network = manifest.as_ref().and_then(|m| m.conn_node.network);
+    let router = match (network, manifest.as_ref()) {
+        (Some(_), Some(m)) => m
+            .keelson
+            .connect
+            .as_ref()
+            .expect("the compiler requires connect with a network")
+            .as_str(),
+        _ => net::ROUTER,
+    };
+    let config = net::config(network.as_ref());
+    if let ConfigV4::Static(cfg) = &config.ipv4 {
+        println!(
+            "NET address={} source={=str} router={=str}",
+            cfg.address,
+            if network.is_some() {
+                "manifest"
+            } else {
+                "factory"
+            },
+            router,
+        );
+    }
     let resources = cortex_m::singleton!(: StackResources<3> = StackResources::new()).unwrap();
-    let (stack, runner) = embassy_net::new(device, net::config(), resources, net::seed());
+    let (stack, runner) = embassy_net::new(device, config, resources, net::seed());
     spawner.spawn(net_task(runner).unwrap());
-    spawner.spawn(uplink_task(stack, identity, mode).unwrap());
+    spawner.spawn(uplink_task(stack, router, identity, mode).unwrap());
+    if let Some(server) = network.and_then(|n| n.ntp) {
+        spawner.spawn(sntp_task(stack, server).unwrap());
+    }
 
     let timeout_ms = manifest
         .as_ref()
@@ -361,23 +402,32 @@ async fn control(
 /// Keeps one zenoh session open to the router, publishing each status the
 /// control loop signals; on any failure, drops it and reconnects with
 /// backoff. Runs at thread level: nothing here can delay a tick. The wall
-/// clock lives here, its only reader (D-044).
+/// clock's only reader (D-044).
 #[embassy_executor::task]
-async fn uplink_task(stack: Stack<'static>, identity: Option<Identity>, mode: Mode) -> ! {
+async fn uplink_task(
+    stack: Stack<'static>,
+    router: &'static str,
+    identity: Option<Identity>,
+    mode: Mode,
+) -> ! {
     stack.wait_config_up().await;
     let config = Config::new(TcpLinkManager::new(stack));
-    let clock = WallClock::new();
     let mut backoff = BACKOFF_MIN;
     loop {
-        let endpoint = Endpoint::try_from(UPLINK_ENDPOINT).unwrap();
+        let Ok(endpoint) = Endpoint::try_from(router) else {
+            // The compiler checked it; a board that cannot parse it says
+            // so and stays off the network rather than guess.
+            println!("UPLINK bad endpoint={=str}", router);
+            loop {
+                Timer::after_secs(3600).await;
+            }
+        };
         let builder = zenoh::session!(Config: config);
         if let Ok(session) = builder.connect(endpoint).await {
-            println!("UPLINK up endpoint={=str}", UPLINK_ENDPOINT);
+            println!("UPLINK up endpoint={=str}", router);
             backoff = BACKOFF_MIN;
             match &identity {
-                Some(id) => {
-                    select(session.run(), publish_keelson(&session, id, mode, &clock)).await
-                }
+                Some(id) => select(session.run(), publish_keelson(&session, id, mode)).await,
                 None => select(session.run(), publish_text(&session)).await,
             };
             println!("UPLINK down");
@@ -391,12 +441,7 @@ async fn uplink_task(stack: Stack<'static>, identity: Option<Identity>, mode: Mo
 /// `entity_health`, `conn_state` and `manifest`, under the `coxswain`
 /// source. Returns when a put fails. No liveliness tokens yet: zenoh-nostd
 /// cannot declare them (D-044).
-async fn publish_keelson(
-    session: &Session<'_, Config>,
-    id: &Identity,
-    mode: Mode,
-    clock: &WallClock,
-) {
+async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mode) {
     let key = |subject| {
         keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::COXSWAIN)
     };
@@ -433,9 +478,12 @@ async fn publish_keelson(
             continue;
         };
         let at = now();
-        let t = clock.now(at);
+        let (t, clock) = CLOCK.lock(|c| {
+            let c = c.borrow();
+            (c.now(at), c.status(at))
+        });
         let node = keelson::ConnNodeHealth {
-            clock: clock.status(at),
+            clock,
             mode: mode.name(),
             safe_mode: mode != Mode::Normal,
         };
@@ -468,6 +516,67 @@ async fn publish_keelson(
             id.revision,
             id.self_sufficient
         ));
+    }
+}
+
+/// Keeps the wall clock synced from the manifest's SNTP server (D-044).
+#[embassy_executor::task]
+async fn sntp_task(stack: Stack<'static>, server: SocketV4) -> ! {
+    stack.wait_config_up().await;
+    let mut rx_meta = [PacketMetadata::EMPTY; 2];
+    let mut tx_meta = [PacketMetadata::EMPTY; 2];
+    let mut rx_buf = [0u8; 2 * sntp::PACKET_LEN];
+    let mut tx_buf = [0u8; 2 * sntp::PACKET_LEN];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    socket.bind(0).expect("a fresh socket binds");
+    let remote = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(server.ip)), server.port);
+    loop {
+        let wait = match sync_once(&socket, remote).await {
+            Ok(()) => SNTP_POLL,
+            Err(why) => {
+                println!("CLOCK ntp no-sync why={=str}", why);
+                SNTP_RETRY
+            }
+        };
+        Timer::after(wait).await;
+    }
+}
+
+/// One SNTP exchange; on a good reply, syncs the clock.
+async fn sync_once(socket: &UdpSocket<'_>, remote: IpEndpoint) -> Result<(), &'static str> {
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).map_err(|_| "rng")?;
+    let nonce = u64::from_le_bytes(nonce);
+    let sent = now();
+    socket
+        .send_to(&sntp::request(nonce), remote)
+        .await
+        .map_err(|_| "send")?;
+    let deadline = Instant::now() + SNTP_TIMEOUT;
+    let mut buf = [0u8; sntp::PACKET_LEN];
+    loop {
+        let (n, meta) = with_deadline(deadline, socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| "timeout")?
+            .map_err(|_| "recv")?;
+        let arrived = now();
+        if meta.endpoint != remote {
+            continue;
+        }
+        let reply = match sntp::parse(&buf[..n], nonce) {
+            Ok(reply) => reply,
+            // Another exchange's reply, late: keep waiting for ours.
+            Err(sntp::Reject::NotOurs) => continue,
+            Err(sntp::Reject::Unsynchronized) => return Err("server-unsynchronized"),
+            Err(_) => return Err("bad-reply"),
+        };
+        let wall = reply.wall_at_arrival(sent.as_nanos(), arrived.as_nanos());
+        CLOCK.lock(|c| c.borrow_mut().sync(ClockSource::Ntp, arrived, wall));
+        println!(
+            "CLOCK ntp synced unix_s={=i64}",
+            (wall / 1_000_000_000) as i64
+        );
+        return Ok(());
     }
 }
 

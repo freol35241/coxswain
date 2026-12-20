@@ -98,7 +98,7 @@ pub fn open_links(
         }
         let input = KeelsonBusInput::new(
             session,
-            manifest.keelson_base_path.as_str(),
+            manifest.keelson.base_path.as_str(),
             entity,
             sensors,
             std_defaults(),
@@ -111,7 +111,7 @@ pub fn open_links(
             Some(
                 KeelsonBusOutput::new(
                     session,
-                    manifest.keelson_base_path.as_str(),
+                    manifest.keelson.base_path.as_str(),
                     entity,
                     effectors,
                 )

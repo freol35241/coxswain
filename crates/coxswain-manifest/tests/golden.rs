@@ -46,7 +46,7 @@ fn example_compiles_and_roundtrips() {
     assert_eq!(manifest.vessel_id.as_str(), "example-vessel-01");
     assert_eq!(manifest.name.as_str(), "Example");
     assert_eq!(manifest.revision, 7);
-    assert_eq!(manifest.schema_version, 12);
+    assert_eq!(manifest.schema_version, 13);
     assert_eq!(manifest.buses.len(), 6);
     assert_eq!(manifest.sensors.len(), 7);
     assert_eq!(manifest.actuator_nodes.len(), 3);
@@ -523,11 +523,11 @@ fn rejects_inner_loop_on_udp_bus_outside_conn_segment() {
     ));
 }
 
-// Rule 10: schema_version must be 12. A prior-version manifest (schema_version
+// Rule 10: schema_version must be 13. A prior-version manifest (schema_version
 // 11) is rejected outright now, same doctrine as every prior bump.
 #[test]
 fn rejects_unknown_schema_version() {
-    let src = patched("schema_version = 12", "schema_version = 11");
+    let src = patched("schema_version = 13", "schema_version = 11");
     assert_eq!(
         expect_invalid(&src),
         ValidateError::UnsupportedSchemaVersion(11)
@@ -556,17 +556,41 @@ fn stream_stale_bounds() {
 #[test]
 fn keelson_base_path_defaults_to_keelson() {
     let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
-    assert_eq!(manifest.keelson_base_path.as_str(), "keelson");
+    assert_eq!(manifest.keelson.base_path.as_str(), "keelson");
+    assert_eq!(manifest.keelson.connect, None);
+    assert_eq!(manifest.conn_node.network, None);
+}
+
+/// The example with `extra` appended: TOML lets a later table define
+/// `[keelson]` and `[conn_node.network]`.
+fn with(extra: &str) -> String {
+    format!("{EXAMPLE}\n{extra}\n")
 }
 
 #[test]
-fn keelson_base_path_is_compiled() {
+fn keelson_section_is_compiled() {
+    let manifest = coxswain_manifest::compile(&with(
+        "[keelson]\nbase_path = \"rise/fleet\"\nconnect = \"tls/router.example:7447\"",
+    ))
+    .unwrap();
+    assert_eq!(manifest.keelson.base_path.as_str(), "rise/fleet");
+    assert_eq!(
+        manifest.keelson.connect.map(|c| c.as_str().to_string()),
+        Some("tls/router.example:7447".into())
+    );
+}
+
+// D-045: the base path left [manifest] for [keelson].
+#[test]
+fn keelson_base_path_is_no_longer_a_manifest_field() {
     let src = patched(
         "vessel_id      = \"example-vessel-01\"",
         "vessel_id      = \"example-vessel-01\"\nkeelson_base_path = \"rise/fleet\"",
     );
-    let manifest = coxswain_manifest::compile(&src).unwrap();
-    assert_eq!(manifest.keelson_base_path.as_str(), "rise/fleet");
+    assert!(matches!(
+        coxswain_manifest::compile(&src),
+        Err(CompileError::Toml(_))
+    ));
 }
 
 #[test]
@@ -582,10 +606,7 @@ fn rejects_malformed_keelson_base_path() {
         "a?b",
         "a#b",
     ] {
-        let src = patched(
-            "vessel_id      = \"example-vessel-01\"",
-            &format!("vessel_id      = \"example-vessel-01\"\nkeelson_base_path = {bad:?}"),
-        );
+        let src = with(&format!("[keelson]\nbase_path = {bad:?}"));
         assert_eq!(
             expect_invalid(&src),
             ValidateError::KeelsonBasePathInvalid {
@@ -594,6 +615,131 @@ fn rejects_malformed_keelson_base_path() {
             "{bad:?}"
         );
     }
+}
+
+#[test]
+fn rejects_malformed_keelson_connect() {
+    for bad in ["", "tcp", "/10.0.0.1:7447", "tcp/", "TCP/10.0.0.1:7447"] {
+        let src = with(&format!("[keelson]\nconnect = {bad:?}"));
+        assert!(
+            matches!(
+                expect_invalid(&src),
+                ValidateError::KeelsonConnectInvalid { .. }
+            ),
+            "{bad:?}"
+        );
+    }
+    let long = format!("tcp/{}:7447", "a".repeat(30));
+    assert!(matches!(
+        expect_invalid(&with(&format!("[keelson]\nconnect = {long:?}"))),
+        ValidateError::KeelsonConnectInvalid { .. }
+    ));
+}
+
+const BENCH_KEELSON: &str = "[keelson]\nconnect = \"tcp/10.10.20.1:7447\"";
+
+fn network(body: &str) -> String {
+    with(&format!("{BENCH_KEELSON}\n[conn_node.network]\n{body}"))
+}
+
+#[test]
+fn network_is_compiled() {
+    let m = coxswain_manifest::compile(&network(
+        "address = \"10.10.20.3/24\"\ngateway = \"10.10.20.254\"\nntp = \"192.168.1.10\"",
+    ))
+    .unwrap();
+    assert_eq!(
+        m.conn_node.network,
+        Some(coxswain_manifest::NetworkEntry {
+            address: [10, 10, 20, 3],
+            prefix_len: 24,
+            gateway: Some([10, 10, 20, 254]),
+            ntp: Some(coxswain_manifest::SocketV4 {
+                ip: [192, 168, 1, 10],
+                port: 123
+            }),
+        })
+    );
+    let m = coxswain_manifest::compile(&network(
+        "address = \"10.10.20.3/24\"\nntp = \"10.10.20.1:12323\"",
+    ))
+    .unwrap();
+    let net = m.conn_node.network.unwrap();
+    assert_eq!(net.gateway, None);
+    assert_eq!(
+        net.ntp,
+        Some(coxswain_manifest::SocketV4 {
+            ip: [10, 10, 20, 1],
+            port: 12323
+        })
+    );
+}
+
+#[test]
+fn rejects_unusable_network() {
+    for (body, field) in [
+        ("address = \"10.10.20.3\"", "address"),
+        ("address = \"10.10.20.300/24\"", "address"),
+        ("address = \"10.10.020.3/24\"", "address"),
+        ("address = \"10.10.20.3/31\"", "address"),
+        ("address = \"10.10.20.0/24\"", "address"),
+        ("address = \"10.10.20.255/24\"", "address"),
+        (
+            "address = \"10.10.20.3/24\"\ngateway = \"10.10.21.1\"",
+            "gateway",
+        ),
+        (
+            "address = \"10.10.20.3/24\"\ngateway = \"10.10.20.3\"",
+            "gateway",
+        ),
+        ("address = \"10.10.20.3/24\"\nntp = \"10.10.20.1:0\"", "ntp"),
+        ("address = \"10.10.20.3/24\"\nntp = \"10.10.20.1:x\"", "ntp"),
+        // Off the subnet with no gateway.
+        ("address = \"10.10.20.3/24\"\nntp = \"192.168.1.10\"", "ntp"),
+    ] {
+        match expect_invalid(&network(body)) {
+            ValidateError::NetworkInvalid { field: f, .. } => assert_eq!(f, field, "{body}"),
+            e => panic!("{body}: {e:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_networked_node_needs_a_reachable_tcp_router() {
+    let net = "[conn_node.network]\naddress = \"10.10.20.3/24\"";
+    assert_eq!(
+        expect_invalid(&with(net)),
+        ValidateError::KeelsonConnectRequired
+    );
+    for connect in [
+        "udp/10.10.20.1:7447",
+        "tcp/router.local:7447",
+        "tcp/10.10.20.1",
+        "tcp/192.168.1.1:7447",
+    ] {
+        let src = with(&format!("[keelson]\nconnect = {connect:?}\n{net}"));
+        assert!(
+            matches!(
+                expect_invalid(&src),
+                ValidateError::KeelsonConnectInvalid { .. }
+            ),
+            "{connect}"
+        );
+    }
+    // Through a gateway, off the subnet is fine.
+    let src = with(&format!(
+        "[keelson]\nconnect = \"tcp/192.168.1.1:7447\"\n{net}\ngateway = \"10.10.20.1\""
+    ));
+    coxswain_manifest::compile(&src).unwrap();
+}
+
+#[test]
+fn rejects_network_on_hosted() {
+    let src = network("address = \"10.10.20.3/24\"").replace(
+        "board          = \"nucleo-h753zi\"",
+        "board          = \"hosted\"",
+    );
+    assert_eq!(expect_invalid(&src), ValidateError::NetworkOnHosted);
 }
 
 // ------------------------------------------------------------- tampering
@@ -671,10 +817,10 @@ fn wrong_magic_is_rejected() {
 #[test]
 fn wrong_header_version_is_rejected() {
     let mut blob = example_blob();
-    blob[4] = 13;
+    blob[4] = 14;
     assert_eq!(
         coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())),
-        Err(ReadError::BadVersion(13))
+        Err(ReadError::BadVersion(14))
     );
 }
 
