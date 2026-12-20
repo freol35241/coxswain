@@ -10,7 +10,7 @@ use zenoh::Wait;
 use zenoh::pubsub::Subscriber;
 
 use crate::bus::StdSource;
-use crate::convert::open;
+use crate::convert::{open, proto_to_wall};
 use crate::error::Error;
 use crate::keys::{self, COXSWAIN, subject};
 use crate::proto::{coxswain as pb, foxglove, keelson};
@@ -60,6 +60,20 @@ pub struct ConnEventUpdate {
     pub previous_holder: Option<ClaimantId>,
     pub cause: pb::conn_event_msg::Cause,
     pub failsafe: pb::Failsafe,
+}
+
+/// One `log_message` line (D-046).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogUpdate {
+    pub enclosed_at: SystemTime,
+    /// When it was logged: before `enclosed_at` for a line held through an
+    /// outage.
+    pub logged_at: SystemTime,
+    pub level: foxglove::log::Level,
+    pub message: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
 }
 
 pub struct Observer {
@@ -145,6 +159,49 @@ impl Observer {
     /// long as the client lives; malformed samples are dropped.
     /// Subscribe to the vessel's `conn_event` stream (D-038). Ids that do
     /// not fit a `ClaimantId` and unknown enum values drop the sample.
+    /// Subscribe to the vessel's `log_message` (D-046). Malformed samples
+    /// are dropped.
+    pub fn subscribe_logs(&mut self) -> Result<Receiver<LogUpdate>, Error> {
+        let (tx, rx) = mpsc::channel();
+        let key = keys::pubsub_key(
+            &self.base_path,
+            &self.entity_id,
+            subject::LOG_MESSAGE,
+            COXSWAIN,
+        );
+        let sub = self
+            .session
+            .declare_subscriber(key)
+            .callback(move |sample| {
+                let Ok((enclosed_at, inner)) = open(&sample.payload().to_bytes()) else {
+                    return;
+                };
+                let Ok(msg) = foxglove::Log::decode(inner.as_slice()) else {
+                    return;
+                };
+                let (Some(ts), Ok(level)) =
+                    (msg.timestamp, foxglove::log::Level::try_from(msg.level))
+                else {
+                    return;
+                };
+                let Ok(logged_at) = proto_to_wall(&ts) else {
+                    return;
+                };
+                let _ = tx.send(LogUpdate {
+                    enclosed_at,
+                    logged_at,
+                    level,
+                    message: msg.message,
+                    name: msg.name,
+                    file: msg.file,
+                    line: msg.line,
+                });
+            })
+            .wait()?;
+        self.subscribers.push(sub);
+        Ok(rx)
+    }
+
     pub fn subscribe_conn_events(&mut self) -> Result<Receiver<ConnEventUpdate>, Error> {
         let (tx, rx) = mpsc::channel();
         let key = keys::pubsub_key(

@@ -19,6 +19,7 @@ use coxswain_guidance::Guidance;
 use coxswain_supervisor::Supervisor;
 
 pub mod control;
+pub mod log;
 pub mod mission;
 
 pub use coxswain_estimator::Rejection;

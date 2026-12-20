@@ -941,7 +941,7 @@ impl Control {
     /// streams stay silent, go stale, and cost the owner the conn.
     fn install(&mut self, mapping: Mapping) {
         if let Err(e) = self.streams.connect(&mapping) {
-            eprintln!("coxswain-hosted: connecting streams failed (continuing): {e}");
+            crate::log!(Warning, "connecting streams failed (continuing): {e}");
         }
         self.mapping = mapping;
     }

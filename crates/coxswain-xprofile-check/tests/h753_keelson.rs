@@ -10,7 +10,10 @@
 //! epoch; `conn_state` and `manifest` match the manifest written; the
 //! one conn change a sensorless node makes, the position failsafe at its
 //! first tick, arrives as a `conn_event` once the uplink is up, stamped
-//! with the time it happened.
+//! with the time it happened; and the node's log (D-046): the lines logged
+//! before the uplink was up arrive once it is, in order and stamped when
+//! logged, and the debug line the manifest's default level leaves out does
+//! not, though RTT has it.
 //!
 //! Opt-in like h753_net: `COXSWAIN_H753_PROBE=1` and `COXSWAIN_H753_ETH=1`,
 //! and zenohd on PATH. Rewrites program flash and both manifest banks.
@@ -25,8 +28,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use coxswain_contract::ConnState;
 use coxswain_keelson::keys::{self, COXSWAIN, subject};
+use coxswain_keelson::proto::foxglove::log::Level;
 use coxswain_keelson::proto::{core as kcore, coxswain as cx, keelson};
-use coxswain_keelson::{ConnEventCause, Failsafe, Observer};
+use coxswain_keelson::{ConnEventCause, Failsafe, LogUpdate, Observer};
 use prost::Message;
 use zenoh::Wait;
 
@@ -93,6 +97,7 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
     let mut observer = Observer::new(client.clone(), &base, &entity);
     let health_updates = observer.subscribe_health().unwrap();
     let conn_events = observer.subscribe_conn_events().unwrap();
+    let logs = observer.subscribe_logs().unwrap();
     let sub = |subj: &str| {
         client
             .declare_subscriber(keys::pubsub_key(&base, &entity, subj, COXSWAIN))
@@ -198,6 +203,82 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
         "a second conn_event, with nothing changing"
     );
 
+    // The log, up to the uplink coming up: all logged before it was.
+    let mut lines: Vec<LogUpdate> = Vec::new();
+    while !lines
+        .last()
+        .is_some_and(|l| l.message.starts_with("uplink up"))
+    {
+        lines.push(
+            logs.recv_timeout(FIRST_TIMEOUT)
+                .unwrap_or_else(|_| panic!("no uplink-up log line; got {lines:#?}")),
+        );
+    }
+    let hash = coxswain_manifest::manifest_hash(&blob);
+    let hash8: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let got: Vec<(Level, &str)> = lines
+        .iter()
+        .map(|l| (l.level, l.message.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                Level::Info,
+                format!(
+                    "boot: reset {}, manifest bank A revision {} hash {hash8}, mode normal",
+                    lines[0]
+                        .message
+                        .split_once("reset ")
+                        .and_then(|(_, rest)| rest.split_once(','))
+                        .map_or("?", |(cause, _)| cause),
+                    manifest.revision
+                )
+                .as_str()
+            ),
+            (
+                Level::Info,
+                "network 10.10.20.2/24 (factory), router tcp/10.10.20.1:7447"
+            ),
+            (
+                Level::Warning,
+                "conn failsafe: unheld, disarmed, failsafe position_degraded"
+            ),
+            (Level::Info, "uplink up tcp/10.10.20.1:7447"),
+        ],
+        "{lines:#?}"
+    );
+    for pair in lines.windows(2) {
+        assert!(pair[0].logged_at <= pair[1].logged_at, "{pair:#?}");
+    }
+    for l in &lines {
+        assert_eq!(l.name, "coxswain-conn-h753");
+        assert!(l.file.ends_with("conn.rs") && l.line > 0, "{l:?}");
+        assert!(l.logged_at <= l.enclosed_at, "{l:?}");
+    }
+    let up = &lines[3];
+    eprintln!(
+        "h753_keelson: boot logged {:.3} s, uplink up {:.3} s, sent {:.3} s",
+        lines[0]
+            .logged_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64(),
+        up.logged_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64(),
+        lines[0]
+            .enclosed_at
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64(),
+    );
+    assert!(
+        lines[0].logged_at < lines[0].enclosed_at,
+        "the boot line was sent when logged, not held until the uplink"
+    );
+
     let (status, raw) = board_run.join().unwrap();
     assert!(
         status.success(),
@@ -209,4 +290,6 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
             && !raw.contains("EVENT dropped"),
         "raw output:\n{raw}"
     );
+    // RTT has every line, the debug one the bus did not get included.
+    assert!(raw.contains("LOG debug watchdog"), "raw output:\n{raw}");
 }

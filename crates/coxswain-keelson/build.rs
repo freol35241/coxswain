@@ -14,6 +14,7 @@ fn main() {
                 "protos/payloads/EntityHealth.proto",
                 "protos/payloads/LocationFixQuality.proto",
                 "protos/payloads/foxglove/LocationFix.proto",
+                "protos/payloads/foxglove/Log.proto",
                 "protos/payloads/ControlOwnershipEvent.proto",
                 "protos/payloads/ControlOwnershipState.proto",
                 "protos/payloads/EmergencyStopState.proto",

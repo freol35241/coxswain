@@ -8,10 +8,10 @@ use coxswain_contract::{
     ArmingState, ClaimantId, ConnState, EstimatorHealth, HealthLevel, Setpoint,
 };
 use coxswain_keelson::proto::{core as kcore, coxswain as cx, keelson};
-use coxswain_keelson::{Failsafe, IoHealth, SupervisorHealth, health_message};
+use coxswain_keelson::{Failsafe, IoHealth, SupervisorHealth, health_message, log_message};
 use coxswain_keelson_wire::{
-    ClockSource, ClockStatus, ConnCause, ConnChange, ConnNodeHealth, WallTime, Writer, conn_event,
-    conn_state, entity_health, manifest_info, pubsub_key, seal,
+    ClockSource, ClockStatus, ConnCause, ConnChange, ConnNodeHealth, Level, WallTime, Writer,
+    conn_event, conn_state, entity_health, log, manifest_info, pubsub_key, seal,
 };
 use coxswain_supervisor::{Directive, FailsafeCause};
 use prost::Message;
@@ -333,6 +333,45 @@ fn conn_event_matches_the_hosted_encoding() {
                     assert_eq!(ours, envelope(reference.encode_to_vec()), "{change:?}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn log_matches_the_hosted_encoding() {
+    use coxswain_keelson::proto::foxglove::log::Level as Reference;
+    let levels = [
+        (Level::Debug, Reference::Debug),
+        (Level::Info, Reference::Info),
+        (Level::Warning, Reference::Warning),
+        (Level::Error, Reference::Error),
+        (Level::Fatal, Reference::Fatal),
+    ];
+    let logged = WallTime {
+        seconds: 1_766_145_590,
+        nanos: 7,
+    };
+    let logged_wall = UNIX_EPOCH + Duration::new(logged.seconds as u64, logged.nanos as u32);
+    // Empty strings and a zero line are omitted, as proto3 omits them.
+    let lines = [
+        (
+            "uplink up tcp/10.10.20.1:7447",
+            "conn_node",
+            "src/bin/conn.rs",
+            471,
+        ),
+        ("", "", "", 0),
+        ("ünïcode", "hosted", "", u32::MAX),
+    ];
+    for (level, reference_level) in levels {
+        for (message, name, file, line) in lines {
+            let reference = log_message(logged_wall, reference_level, message, name, file, line);
+            let ours = sealed(|w| log(w, logged, level, message, name, file, line));
+            assert_eq!(
+                ours,
+                envelope(reference.encode_to_vec()),
+                "{level:?} {message:?}"
+            );
         }
     }
 }

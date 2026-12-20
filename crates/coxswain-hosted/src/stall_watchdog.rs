@@ -65,8 +65,9 @@ where
 /// The production `on_stall`: abort, not exit, so no destructor or
 /// buffered I/O on a wedged thread can hold the process up.
 pub fn abort_on_stall(stalled_for: Duration) {
-    eprintln!(
-        "coxswain-hosted: control loop stalled for {} ms (limit {} ms), aborting",
+    coxswain_hosted::log!(
+        Fatal,
+        "control loop stalled for {} ms (limit {} ms), aborting",
         stalled_for.as_millis(),
         STALL_TIMEOUT.as_millis()
     );

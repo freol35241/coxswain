@@ -80,6 +80,18 @@ pub struct KeelsonToml {
     pub base_path: Option<String>,
     /// The zenoh endpoint to connect to, e.g. `tcp/10.0.0.1:7447`.
     pub connect: Option<String>,
+    /// The least severe log line published on `log_message` (D-046);
+    /// defaults to `info`.
+    pub log_level: Option<LogLevelToml>,
+}
+
+#[derive(Copy, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevelToml {
+    Debug,
+    Info,
+    Warning,
+    Error,
 }
 
 /// The body frame's named reference point (D-033): a descriptive label, e.g.

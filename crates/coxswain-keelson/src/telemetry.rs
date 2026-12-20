@@ -74,7 +74,7 @@ fn failsafe_detail(f: pb::Failsafe) -> &'static str {
 /// Keelson 0.6 §5.2: a static-capability source declares a subject token for
 /// each at session open, whether or not this vessel will ever produce it.
 /// tests/conformance.rs checks it against what the `put` calls below reach.
-const PUBLISHED_SUBJECTS: [&str; 22] = [
+const PUBLISHED_SUBJECTS: [&str; 23] = [
     subject::LOCATION_FIX,
     subject::HEADING_TRUE_NORTH_DEG,
     subject::YAW_RATE_DEGPS,
@@ -93,6 +93,7 @@ const PUBLISHED_SUBJECTS: [&str; 22] = [
     subject::ENTITY_HEALTH,
     subject::CONN_STATE,
     subject::CONN_EVENT,
+    subject::LOG_MESSAGE,
     subject::MANIFEST,
     subject::HEADING_TRUE_NORTH_DEG_SETPOINT,
     subject::SPEED_OVER_GROUND_KNOTS_SETPOINT,
@@ -474,6 +475,23 @@ impl TelemetryPublisher {
         self.put(subject::CONN_EVENT, COXSWAIN, seal(t_wall, &msg))
     }
 
+    /// One line of the vessel's log (D-046), as `foxglove.Log`: `logged_at`
+    /// is when it was logged, the envelope when it is sent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_log(
+        &self,
+        t_wall: SystemTime,
+        logged_at: SystemTime,
+        level: foxglove::log::Level,
+        message: &str,
+        name: &str,
+        file: &str,
+        line: u32,
+    ) -> Result<(), Error> {
+        let msg = log_message(logged_at, level, message, name, file, line);
+        self.put(subject::LOG_MESSAGE, COXSWAIN, seal(t_wall, &msg))
+    }
+
     /// The emergency stop latch, on every change and with the 1 Hz status.
     pub fn publish_emergency_stop(
         &self,
@@ -566,6 +584,25 @@ impl TelemetryPublisher {
 /// The `entity_health` message [`TelemetryPublisher::publish_health`]
 /// publishes. Public so the conn node's no_std encoder
 /// (coxswain-keelson-wire) can be checked byte for byte against it.
+/// `foxglove.Log`, as [`TelemetryPublisher::publish_log`] puts it.
+pub fn log_message(
+    logged_at: SystemTime,
+    level: foxglove::log::Level,
+    message: &str,
+    name: &str,
+    file: &str,
+    line: u32,
+) -> foxglove::Log {
+    foxglove::Log {
+        timestamp: Some(wall_to_proto(logged_at)),
+        level: level as i32,
+        message: message.to_string(),
+        name: name.to_string(),
+        file: file.to_string(),
+        line,
+    }
+}
+
 pub fn health_message(
     t_wall: SystemTime,
     h: &EstimatorHealth,

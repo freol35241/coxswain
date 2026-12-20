@@ -30,6 +30,7 @@ use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_drivers::rc::{self, RcAdapter};
 use coxswain_hosted::control::{self, Control, Station};
+use coxswain_hosted::log;
 use coxswain_hosted::{Axes, Axis, ConnCause, Core, FailsafeCause, TickOutput, Trigger};
 use coxswain_keelson::rpc::Caller;
 use coxswain_keelson::{
@@ -269,7 +270,7 @@ fn ingest_measurement(core: &mut Core, logged: &mut bool, m: &Measurement) {
     if let Err(rejection) = core.ingest(m)
         && !*logged
     {
-        eprintln!("coxswain-hosted: measurement rejected (continuing): {rejection:?}");
+        log!(Warning, "measurement rejected (continuing): {rejection:?}");
         *logged = true;
     }
 }
@@ -323,8 +324,9 @@ fn open_recorder(dir: Option<&str>, bus_id: &str) -> Option<recorder::BusRecorde
     match recorder::BusRecorder::open(std::path::Path::new(dir), bus_id) {
         Ok(rec) => Some(rec),
         Err(e) => {
-            eprintln!(
-                "coxswain-hosted: --record-nmea {dir:?}: bus {bus_id:?}: could not open, \
+            log!(
+                Warning,
+                "--record-nmea {dir:?}: bus {bus_id:?}: could not open, \
                  recording disabled for this bus (continuing): {e}"
             );
             None
@@ -545,8 +547,9 @@ impl N2kErrorCounters {
         };
         *count += 1;
         if *count == 1 {
-            eprintln!(
-                "coxswain-hosted: bus {bus_id:?}: N2K decode error {name} (continuing, counted \
+            log!(
+                Warning,
+                "bus {bus_id:?}: N2K decode error {name} (continuing, counted \
                  not fatal; a shared bus carries traffic this profile does not speak)"
             );
         }
@@ -841,6 +844,7 @@ fn run() -> Result<(), String> {
     let manifest =
         coxswain_manifest::read(&blob, &pubkey).map_err(|e| format!("{}: {e}", args.manifest))?;
     let hash = coxswain_manifest::manifest_hash(&blob);
+    log::set_level(manifest.keelson.log_level);
     // D-034: a release build runs only manifests that declare themselves
     // self-sufficient. The manifest cannot guard against being deployed to
     // the wrong place; the binary can.
@@ -1108,8 +1112,9 @@ fn run() -> Result<(), String> {
                     bus.kind
                 ));
             }
-            eprintln!(
-                "coxswain-hosted: bus {:?} has no --port mapping; enrichment sensors on it, \
+            log!(
+                Warning,
+                "bus {:?} has no --port mapping; enrichment sensors on it, \
                  if any, will not stream",
                 bus.id.as_str()
             );
@@ -1124,8 +1129,9 @@ fn run() -> Result<(), String> {
             .and_then(|dir| match std::fs::create_dir_all(dir) {
                 Ok(()) => Some(dir),
                 Err(e) => {
-                    eprintln!(
-                        "coxswain-hosted: --record-nmea {dir:?}: could not create directory, \
+                    log!(
+                        Warning,
+                        "--record-nmea {dir:?}: could not create directory, \
                      recording disabled (continuing): {e}"
                     );
                     None
@@ -1143,8 +1149,9 @@ fn run() -> Result<(), String> {
             continue;
         };
         let Some(wiring) = nmea0183_wiring(bus.id.as_str(), manifest.sensors.as_slice()) else {
-            eprintln!(
-                "coxswain-hosted: bus {:?} mapped but no sensor on it uses driver \"nmea0183\"; \
+            log!(
+                Warning,
+                "bus {:?} mapped but no sensor on it uses driver \"nmea0183\"; \
                  leaving the port unopened",
                 bus.id.as_str()
             );
@@ -1223,8 +1230,9 @@ fn run() -> Result<(), String> {
                 ));
             }
             Err(e) => {
-                eprintln!(
-                    "coxswain-hosted: bus {:?}: UDP listen on 0.0.0.0:{} failed (continuing, \
+                log!(
+                    Warning,
+                    "bus {:?}: UDP listen on 0.0.0.0:{} failed (continuing, \
                      enrichment only): {e}",
                     bus.id.as_str(),
                     bus.listen_port
@@ -1251,8 +1259,9 @@ fn run() -> Result<(), String> {
         };
         let sensors = nmea2000_sensors(bus.id.as_str(), manifest.sensors.as_slice());
         if sensors.is_empty() {
-            eprintln!(
-                "coxswain-hosted: bus {:?} mapped but no sensor on it uses driver \"nmea2000\"; \
+            log!(
+                Warning,
+                "bus {:?} mapped but no sensor on it uses driver \"nmea2000\"; \
                  leaving the interface unopened",
                 bus.id.as_str()
             );
@@ -1379,8 +1388,9 @@ fn run() -> Result<(), String> {
     let mut keelson_links = keelson_bus::open_links(&session, &manifest, boot)?;
     #[cfg(not(feature = "keelson-bus"))]
     for bus_id in &keelson_carrying {
-        eprintln!(
-            "coxswain-hosted: keelson bus {bus_id:?} carries enrichment only and this build has \
+        log!(
+            Warning,
+            "keelson bus {bus_id:?} carries enrichment only and this build has \
              no keelson-bus feature; not wired"
         );
     }
@@ -1460,6 +1470,21 @@ fn run() -> Result<(), String> {
     // exactly this before treating the unit as started.
     let mut notifier = sd_notify::Notifier::from_env();
     notifier.ready();
+    log!(
+        Info,
+        "started: vessel {} revision {} manifest {}, {}",
+        manifest.vessel_id.as_str(),
+        manifest.revision,
+        hash[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        if sim_enabled {
+            "simulated I/O"
+        } else {
+            "bus I/O"
+        },
+    );
     // Armed after boot so manifest checks and session setup never count as
     // a stall; the first beat lands within one tick.
     let heartbeat = stall_watchdog::spawn(
@@ -1476,7 +1501,7 @@ fn run() -> Result<(), String> {
         if let Err(e) = r
             && !*logged
         {
-            eprintln!("coxswain-hosted: publish failed (continuing): {e}");
+            log!(Warning, "publish failed (continuing): {e}");
             *logged = true;
         }
     };
@@ -1583,8 +1608,9 @@ fn run() -> Result<(), String> {
                 }
             }
             if !link.dropped_logged && link.input.dropped() > 0 {
-                eprintln!(
-                    "coxswain-hosted: keelson bus {:?}: malformed samples dropped (continuing)",
+                log!(
+                    Warning,
+                    "keelson bus {:?}: malformed samples dropped (continuing)",
                     link.bus_id
                 );
                 link.dropped_logged = true;
@@ -1621,7 +1647,7 @@ fn run() -> Result<(), String> {
                         }
                     }
                     Some(Err(e)) if !driver_error_logged => {
-                        eprintln!("coxswain-hosted: 0183 sentence rejected (continuing): {e:?}");
+                        log!(Warning, "0183 sentence rejected (continuing): {e:?}");
                         driver_error_logged = true;
                     }
                     _ => {}
@@ -1646,7 +1672,7 @@ fn run() -> Result<(), String> {
                         );
                     }
                     Some(Err(e)) if !driver_error_logged => {
-                        eprintln!("coxswain-hosted: CRSF frame rejected (continuing): {e:?}");
+                        log!(Warning, "CRSF frame rejected (continuing): {e:?}");
                         driver_error_logged = true;
                     }
                     _ => {}
@@ -1668,8 +1694,9 @@ fn run() -> Result<(), String> {
                 match link.power_reader.push(byte, acquired_at) {
                     Some(Ok(status)) => {
                         if !power_report_received {
-                            eprintln!(
-                                "coxswain-hosted: first power report received ({:.1} V)",
+                            log!(
+                                Info,
+                                "first power report received ({:.1} V)",
                                 status.voltage_v
                             );
                             power_report_received = true;
@@ -1677,7 +1704,7 @@ fn run() -> Result<(), String> {
                         core.power(status);
                     }
                     Some(Err(e)) if !driver_error_logged => {
-                        eprintln!("coxswain-hosted: power report rejected (continuing): {e:?}");
+                        log!(Warning, "power report rejected (continuing): {e:?}");
                         driver_error_logged = true;
                     }
                     _ => {}
@@ -1699,8 +1726,9 @@ fn run() -> Result<(), String> {
                 {
                     Ok(Some(CyphalReport::Power(status))) => {
                         if !power_report_received {
-                            eprintln!(
-                                "coxswain-hosted: first power report received ({:.1} V)",
+                            log!(
+                                Info,
+                                "first power report received ({:.1} V)",
                                 status.voltage_v
                             );
                             power_report_received = true;
@@ -1718,8 +1746,9 @@ fn run() -> Result<(), String> {
                     }
                     Ok(None) => {}
                     Err(e) if !driver_error_logged => {
-                        eprintln!(
-                            "coxswain-hosted: cyphal frame on bus {:?} rejected (continuing): {e:?}",
+                        log!(
+                            Warning,
+                            "cyphal frame on bus {:?} rejected (continuing): {e:?}",
                             link.bus_id
                         );
                         driver_error_logged = true;
@@ -1764,6 +1793,7 @@ fn run() -> Result<(), String> {
         let out = core.tick(now);
         control.after_tick(&out, &core, now, wall);
         for c in control.take_changes() {
+            log::record(c.log_level(), file!(), line!(), format_args!("{c}"));
             publish(
                 telemetry.publish_conn_event(
                     wall,
@@ -1880,6 +1910,24 @@ fn run() -> Result<(), String> {
             &mut publish_error_logged,
         );
 
+        // Last, so a line logged anywhere above goes out this tick. Sealed
+        // at the send, not at the tick's `wall`: a line logged during the
+        // tick is later than that.
+        publish(
+            log::drain(|e| {
+                telemetry.publish_log(
+                    SystemTime::now(),
+                    e.at,
+                    log::foxglove_level(e.level),
+                    e.text.as_str(),
+                    log::NAME,
+                    e.file,
+                    e.line,
+                )
+            }),
+            &mut publish_error_logged,
+        );
+
         let elapsed = boot.elapsed();
         tick_max = tick_max.max(tick_start.elapsed());
         if elapsed >= next_status {
@@ -1960,7 +2008,7 @@ fn run() -> Result<(), String> {
             if let Err(e) = writeln!(std::io::stdout(), "{line}")
                 && !status_error_logged
             {
-                eprintln!("coxswain-hosted: status line not written (continuing): {e}");
+                log!(Warning, "status line not written (continuing): {e}");
                 status_error_logged = true;
             }
             tick_max = Duration::ZERO;

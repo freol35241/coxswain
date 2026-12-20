@@ -22,6 +22,7 @@ mod station;
 use coxswain_contract::{ClaimantId, ConnState, GeoPoint};
 use coxswain_hosted::mission::waypoint;
 use coxswain_keelson::proto::core::Envelope;
+use coxswain_keelson::proto::foxglove::log::Level as LogLevel;
 use coxswain_keelson::proto::keelson::emergency_stop_state::State;
 use coxswain_keelson::proto::keelson::interfaces::ErrorResponse;
 use coxswain_keelson::proto::keelson::interfaces::common::CommandResult;
@@ -129,12 +130,12 @@ impl Drop for TempDir {
 /// disabled: the example ring is in Gothenburg harbour and the sim would
 /// start on its first vertex, i.e. on the boundary; the fence has its own
 /// closed-loop scenario and buys nothing here. conn_grant_default stays
-/// "none" as authored.
-fn build_blob() -> (Vec<u8>, String) {
+/// "none" as authored. `keelson` is appended to its `[keelson]` section.
+fn build_blob(keelson: &str) -> (Vec<u8>, String) {
     let anchor = "enabled = true";
     assert!(EXAMPLE.contains(anchor), "geofence anchor moved");
     let source = EXAMPLE.replace(anchor, "enabled = false");
-    let source = format!("{source}\n[keelson]\nbase_path = \"{BASE_PATH}\"\n");
+    let source = format!("{source}\n[keelson]\nbase_path = \"{BASE_PATH}\"\n{keelson}\n");
     assert!(source.contains("conn_grant_default      = \"none\""));
     let source = source + station::STATION_TOML;
     let manifest = coxswain_manifest::compile(&source).expect("patched example compiles");
@@ -184,6 +185,11 @@ struct Harness {
 
 impl Harness {
     fn spawn(name: &str) -> Self {
+        Self::spawn_with(name, "")
+    }
+
+    /// With `keelson` added to the manifest's `[keelson]` section.
+    fn spawn_with(name: &str, keelson: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "coxswain-int-{name}-{}-{}",
             std::process::id(),
@@ -194,7 +200,7 @@ impl Harness {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let tmp = TempDir(dir);
-        let (blob, pubkey_hex) = build_blob();
+        let (blob, pubkey_hex) = build_blob(keelson);
         let blob_path = tmp.0.join("example.cxmanifest");
         std::fs::write(&blob_path, &blob).unwrap();
 
@@ -569,6 +575,54 @@ fn conn_events_end_to_end() {
     };
     assert_eq!(lost.cause, ConnEventCause::HolderLost);
     assert_eq!(lost.conn, ConnState::Unheld);
+}
+
+/// The vessel's log reaches the bus (D-046): a line per conn change, each
+/// stamped with when it was logged.
+#[test]
+fn logs_end_to_end() {
+    let h = Harness::spawn("logs");
+    let mut observer = Observer::new(h.client_session(), BASE_PATH, VESSEL_ID);
+    let logs = observer.subscribe_logs().unwrap();
+    let _client = bring_up(&h);
+
+    let armed = loop {
+        let line = logs.recv_timeout(BRING_UP).expect("no log line");
+        if line.message.starts_with("conn armed") {
+            break line;
+        }
+    };
+    assert_eq!(
+        armed.message,
+        format!("conn armed: held by {}, armed", CLAIMANT.0)
+    );
+    assert_eq!(armed.level, LogLevel::Info);
+    assert_eq!(armed.name, "coxswain-hosted");
+    assert!(armed.file.ends_with("main.rs"), "{}", armed.file);
+    assert!(armed.line > 0);
+    assert!(armed.logged_at <= armed.enclosed_at);
+}
+
+/// Below the manifest's `log_level` nothing is published (D-046).
+#[test]
+fn log_level_filters_the_bus() {
+    let h = Harness::spawn_with("log-level", "log_level = \"warning\"");
+    let mut observer = Observer::new(h.client_session(), BASE_PATH, VESSEL_ID);
+    let logs = observer.subscribe_logs().unwrap();
+    let client = bring_up(&h);
+    // Released while armed: an info line, then a failsafe warning.
+    client.release_control(None).unwrap();
+    loop {
+        let line = logs.recv_timeout(BRING_UP).expect("no claimant-lost line");
+        assert!(line.level >= LogLevel::Warning, "{line:?}");
+        if line.message.contains("failsafe claimant_lost") {
+            assert!(
+                line.message.starts_with("conn failsafe: unheld"),
+                "{line:?}"
+            );
+            break;
+        }
+    }
 }
 
 /// A route uploaded and started over the bus moves her, and says which step

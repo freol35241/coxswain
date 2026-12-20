@@ -92,6 +92,18 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// fixed32. Omitted at 0, as prost omits it.
+    pub fn fixed32(&mut self, field: u32, v: u32) -> Result<(), Overflow> {
+        if v == 0 {
+            return Ok(());
+        }
+        self.tag(field, FIXED32)?;
+        for b in v.to_le_bytes() {
+            self.byte(b)?;
+        }
+        Ok(())
+    }
+
     pub fn bytes(&mut self, field: u32, v: &[u8]) -> Result<(), Overflow> {
         if v.is_empty() {
             return Ok(());

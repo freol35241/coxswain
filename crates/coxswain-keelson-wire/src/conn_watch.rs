@@ -43,6 +43,61 @@ pub struct ConnChange {
     pub failsafe: Option<FailsafeCause>,
 }
 
+impl ConnCause {
+    pub fn name(self) -> &'static str {
+        match self {
+            ConnCause::Granted => "granted",
+            ConnCause::Preempted => "preempted",
+            ConnCause::Released => "released",
+            ConnCause::HandedOver => "handed_over",
+            ConnCause::HolderLost => "holder_lost",
+            ConnCause::Armed => "armed",
+            ConnCause::Disarmed => "disarmed",
+            ConnCause::Stopped => "stopped",
+            ConnCause::Failsafe => "failsafe",
+        }
+    }
+}
+
+impl ConnChange {
+    /// How the log rates it (D-046): a stop, a failsafe or a lost holder
+    /// is a warning, any other change information.
+    pub fn log_level(&self) -> crate::Level {
+        match self.cause {
+            ConnCause::Stopped | ConnCause::Failsafe | ConnCause::HolderLost => {
+                crate::Level::Warning
+            }
+            _ => crate::Level::Info,
+        }
+    }
+}
+
+/// The log's line for it: `conn granted: held by 2, disarmed`, then the
+/// failsafe in force, if any, and the previous holder, if it changed.
+impl core::fmt::Display for ConnChange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "conn {}: ", self.cause.name())?;
+        match self.conn {
+            ConnState::Held(id) => write!(f, "held by {}", id.0)?,
+            ConnState::Unheld => f.write_str("unheld")?,
+        }
+        f.write_str(match self.arming {
+            ArmingState::Armed => ", armed",
+            ArmingState::Disarmed => ", disarmed",
+        })?;
+        if let Some(cause) = self.failsafe {
+            write!(f, ", failsafe {}", crate::failsafe_detail(Some(cause)))?;
+        }
+        // The holder before, where it changed.
+        if let Some(id) = self.previous_holder
+            && self.conn != ConnState::Held(id)
+        {
+            write!(f, ", was held by {}", id.0)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct ConnWatch {
     conn: ConnState,
     arming: ArmingState,
@@ -223,5 +278,37 @@ mod tests {
         let d = directive(ConnState::Unheld, ArmingState::Disarmed, None);
         let c = w.after_tick(&d).unwrap();
         assert_eq!((c.cause, c.failsafe), (ConnCause::Failsafe, None));
+    }
+}
+
+#[cfg(test)]
+mod display {
+    use super::*;
+    extern crate std;
+    use std::string::ToString;
+
+    #[test]
+    fn reads_as_a_log_line() {
+        let change = ConnChange {
+            conn: ConnState::Unheld,
+            arming: ArmingState::Disarmed,
+            previous_holder: Some(ClaimantId(2)),
+            cause: ConnCause::Failsafe,
+            failsafe: Some(FailsafeCause::PositionDegraded),
+        };
+        assert_eq!(
+            change.to_string(),
+            "conn failsafe: unheld, disarmed, failsafe position_degraded, was held by 2"
+        );
+        assert_eq!(change.log_level(), crate::Level::Warning);
+        let armed = ConnChange {
+            conn: ConnState::Held(ClaimantId(2)),
+            arming: ArmingState::Armed,
+            cause: ConnCause::Armed,
+            failsafe: None,
+            ..change
+        };
+        assert_eq!(armed.to_string(), "conn armed: held by 2, armed");
+        assert_eq!(armed.log_level(), crate::Level::Info);
     }
 }

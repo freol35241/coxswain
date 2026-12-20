@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use coxswain_manifest::{CompileError, ReadError, ValidateError};
+use coxswain_manifest::{CompileError, LogLevel, ReadError, ValidateError};
 
 const EXAMPLE: &str = include_str!("example.toml");
 
@@ -46,7 +46,7 @@ fn example_compiles_and_roundtrips() {
     assert_eq!(manifest.vessel_id.as_str(), "example-vessel-01");
     assert_eq!(manifest.name.as_str(), "Example");
     assert_eq!(manifest.revision, 7);
-    assert_eq!(manifest.schema_version, 13);
+    assert_eq!(manifest.schema_version, 14);
     assert_eq!(manifest.buses.len(), 6);
     assert_eq!(manifest.sensors.len(), 7);
     assert_eq!(manifest.actuator_nodes.len(), 3);
@@ -527,7 +527,7 @@ fn rejects_inner_loop_on_udp_bus_outside_conn_segment() {
 // 11) is rejected outright now, same doctrine as every prior bump.
 #[test]
 fn rejects_unknown_schema_version() {
-    let src = patched("schema_version = 13", "schema_version = 11");
+    let src = patched("schema_version = 14", "schema_version = 11");
     assert_eq!(
         expect_invalid(&src),
         ValidateError::UnsupportedSchemaVersion(11)
@@ -817,10 +817,10 @@ fn wrong_magic_is_rejected() {
 #[test]
 fn wrong_header_version_is_rejected() {
     let mut blob = example_blob();
-    blob[4] = 14;
+    blob[4] = 15;
     assert_eq!(
         coxswain_manifest::read(&blob, &coxswain_manifest::public_key(&seed())),
-        Err(ReadError::BadVersion(14))
+        Err(ReadError::BadVersion(15))
     );
 }
 
@@ -999,4 +999,32 @@ fn bad_stations_are_refused() {
             field: "max_surge_n"
         }
     );
+}
+
+// D-046: the log level defaults to info and takes Foxglove's names.
+#[test]
+fn keelson_log_level_is_compiled() {
+    let manifest = coxswain_manifest::compile(EXAMPLE).unwrap();
+    assert_eq!(manifest.keelson.log_level, LogLevel::Info);
+    for (name, level) in [
+        ("debug", LogLevel::Debug),
+        ("info", LogLevel::Info),
+        ("warning", LogLevel::Warning),
+        ("error", LogLevel::Error),
+    ] {
+        let manifest =
+            coxswain_manifest::compile(&with(&format!("[keelson]\nlog_level = {name:?}"))).unwrap();
+        assert_eq!(manifest.keelson.log_level, level, "{name}");
+    }
+}
+
+#[test]
+fn rejects_unknown_keelson_log_level() {
+    for bad in ["fatal", "warn", "INFO", ""] {
+        let src = with(&format!("[keelson]\nlog_level = {bad:?}"));
+        assert!(
+            coxswain_manifest::compile(&src).is_err(),
+            "{bad:?} accepted"
+        );
+    }
 }

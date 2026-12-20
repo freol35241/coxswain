@@ -30,12 +30,13 @@ use serde::{Deserialize, Serialize};
 /// `[supervisor] stream_stale_ms`, `[[claimant]] caller` and `may_reset`, and
 /// `[helm]` (D-041). Bumped 12 -> 13 for the `[keelson]` section, which
 /// takes `keelson_base_path` from `[manifest]` as `base_path` and adds
-/// `connect`, and for `[conn_node.network]` (D-045). Otherwise the bump is forced
+/// `connect`, and for `[conn_node.network]` (D-045). Bumped 13 -> 14 for
+/// `[keelson] log_level` (D-046). Otherwise the bump is forced
 /// by the authored shape so a v(n) reader
 /// rejects a v(n+1) manifest and vice versa. Deliberate: pre-release, so old
 /// readers simply reject new blobs and new readers reject old ones, no
 /// migration path needed.
-pub const SCHEMA_VERSION: u16 = 13;
+pub const SCHEMA_VERSION: u16 = 14;
 
 /// Fixed-capacity UTF-8 string, zero-padded. Exists so the blob needs no
 /// allocator; 32 bytes fits every identifier the schema doc uses.
@@ -405,6 +406,20 @@ pub struct KeelsonEntry {
     /// `--connect` overrides it; a conn node with `network` dials it, and
     /// the compiler has checked it is `tcp/<ipv4>:<port>` and reachable.
     pub connect: Option<FixedStr32>,
+    /// The least severe line the vessel publishes on `log_message` (D-046).
+    /// The local log (stderr, RTT) gets every line regardless.
+    pub log_level: LogLevel,
+}
+
+/// A log line's severity, least first (D-046). Foxglove's `Log.Level`
+/// without `fatal`, which is always published.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LogLevel {
+    Debug,
+    #[default]
+    Info,
+    Warning,
+    Error,
 }
 
 /// A claimant that commands over Keelson, named by its `caller` (D-041). Its

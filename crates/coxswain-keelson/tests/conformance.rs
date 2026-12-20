@@ -228,6 +228,16 @@ fn publish_everything(t: &TelemetryPublisher) {
         .unwrap();
     t.publish_manifest_info(now, [0; 32], 1, true, IoSource::Buses)
         .unwrap();
+    t.publish_log(
+        now,
+        now,
+        coxswain_keelson::proto::foxglove::log::Level::Info,
+        "conformance",
+        "hosted",
+        file!(),
+        line!(),
+    )
+    .unwrap();
 }
 
 #[test]

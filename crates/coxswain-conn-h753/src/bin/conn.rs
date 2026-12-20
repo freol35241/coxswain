@@ -18,6 +18,12 @@
 //! drops the session and reconnects with backoff. With no manifest there
 //! is no vessel identity, so it publishes a text status instead.
 //!
+//! The node's log for the operator (D-046): short lines on Keelson's
+//! `log_message` (boot, network, uplink, clock, conn changes), queued where
+//! they happen and sent, stamped with when, once the uplink can; those
+//! below the manifest's `keelson.log_level` are not queued. Every line is
+//! also on RTT as `LOG <level> <text>`.
+//!
 //! Safe mode (no valid manifest, or the last reset was the watchdog's)
 //! never grants the conn to autonomy (D-013). With no manifest there is no
 //! vessel config, so the supervisor does not run at all; what it should run
@@ -37,6 +43,7 @@
 //! TICK <n> supervisor=none          (no manifest)
 //! UPLINK up endpoint=<endpoint>      (each time a session opens)
 //! UPLINK down                        (each time one ends)
+//! LOG <level> <text>                 (each log line, D-046)
 //! TIMING tick_late_max_us=<n>        (before DONE)
 //! ```
 //!
@@ -57,11 +64,12 @@ use core::fmt::Write as _;
 
 use cortex_m_semihosting::debug;
 use coxswain_keelson_wire::{
-    self as keelson, ClockSource, ConnCause, ConnChange, ConnWatch, WallClock, sntp,
+    self as keelson, ClockSource, ConnCause, ConnChange, ConnWatch, Level, LogQueue, Text,
+    WallClock, sntp,
 };
 use defmt::println;
 use embassy_executor::{InterruptExecutor, Spawner};
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select, select3};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{ConfigV4, IpAddress, IpEndpoint, Ipv4Address, Runner, Stack, StackResources};
 use embassy_stm32::interrupt::{self, InterruptExt, Priority};
@@ -85,7 +93,7 @@ use coxswain_contract::{
     ArmingState, ConnState, EstimatorHealth, HealthLevel, PowerStatus, Timestamp,
 };
 use coxswain_estimator::Estimator;
-use coxswain_manifest::{Bank, CompiledManifest, Selection, SocketV4};
+use coxswain_manifest::{Bank, CompiledManifest, LogLevel, Selection, SocketV4};
 use coxswain_supervisor::{Directive, FailsafeCause, Supervisor};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -131,6 +139,40 @@ const EVENT_QUEUE: usize = 16;
 struct Event {
     at: Timestamp,
     change: ConnChange,
+}
+
+/// The node's log (D-046), from anywhere to the uplink: nothing queued
+/// until boot knows the manifest's level, and nothing at all without a
+/// manifest, which leaves nowhere to send it. ~7 KB.
+static LOG: Mutex<CriticalSectionRawMutex, RefCell<LogQueue<Timestamp, LOG_QUEUE>>> =
+    Mutex::new(RefCell::new(LogQueue::new(None)));
+const LOG_QUEUE: usize = 32;
+/// Wakes the uplink for a queued line.
+static LOG_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The process name on each line.
+const LOG_NAME: &str = "coxswain-conn-h753";
+
+/// Logs a line at a level: on RTT always, and queued for Keelson if the
+/// level is enabled. Never waits: callable from the control loop.
+macro_rules! log {
+    ($level:ident, $($arg:tt)+) => {
+        record(Level::$level, file!(), line!(), format_args!($($arg)+))
+    };
+}
+
+fn record(level: Level, file: &'static str, line: u32, args: core::fmt::Arguments<'_>) {
+    let text = Text::<{ keelson::LOG_TEXT_MAX }>::truncated(args);
+    println!("LOG {=str} {=str}", level.name(), text.as_str());
+    let at = now();
+    let queued = LOG.lock(|q| {
+        let mut q = q.borrow_mut();
+        let queued = q.enabled(level);
+        q.push(at, level, file, line, format_args!("{}", text.as_str()));
+        queued
+    });
+    if queued {
+        LOG_READY.signal(());
+    }
 }
 
 /// The latest status, from the control loop to the uplink.
@@ -278,6 +320,51 @@ async fn main(spawner: Spawner) {
         _ => None,
     };
 
+    // D-046: with an identity to publish under, the manifest's level;
+    // without one, nothing is queued. Then the boot, in one line.
+    if let (Some(_), Some(m)) = (&identity, manifest.as_ref()) {
+        let min = match m.keelson.log_level {
+            LogLevel::Debug => Level::Debug,
+            LogLevel::Info => Level::Info,
+            LogLevel::Warning => Level::Warning,
+            LogLevel::Error => Level::Error,
+        };
+        LOG.lock(|q| q.borrow_mut().set_min(Some(min)));
+    }
+    let boot_level = if mode == Mode::Normal && cause != Cause::IndependentWatchdog {
+        Level::Info
+    } else {
+        Level::Warning
+    };
+    match (selection, manifest.as_ref()) {
+        (Selection::Active { bank, hash, .. }, Some(m)) => record(
+            boot_level,
+            file!(),
+            line!(),
+            format_args!(
+                "boot: reset {}, manifest bank {} revision {} hash {}, mode {}",
+                cause.name(),
+                match bank {
+                    Bank::A => "A",
+                    Bank::B => "B",
+                },
+                m.revision,
+                core::str::from_utf8(&hex(&hash)[..8]).unwrap_or("?"),
+                mode.name(),
+            ),
+        ),
+        _ => record(
+            boot_level,
+            file!(),
+            line!(),
+            format_args!(
+                "boot: reset {}, no valid manifest, mode {}",
+                cause.name(),
+                mode.name()
+            ),
+        ),
+    }
+
     // The network comes up before the watchdog starts: bringing the MAC
     // and PHY up takes longer than the shortest watchdog a manifest may
     // set. Both network tasks run at thread level, below the control loop.
@@ -319,6 +406,17 @@ async fn main(spawner: Spawner) {
             },
             router,
         );
+        log!(
+            Info,
+            "network {} ({}), router {}",
+            cfg.address,
+            if network.is_some() {
+                "manifest"
+            } else {
+                "factory"
+            },
+            router,
+        );
     }
     let resources = cortex_m::singleton!(: StackResources<3> = StackResources::new()).unwrap();
     let (stack, runner) = embassy_net::new(device, config, resources, net::seed());
@@ -333,6 +431,7 @@ async fn main(spawner: Spawner) {
         .map_or(watchdog::DEFAULT_TIMEOUT_MS, |m| m.conn_node.watchdog_ms);
     let wdg = watchdog::start(p.IWDG1, timeout_ms);
     println!("WATCHDOG timeout_ms={=u32}", timeout_ms);
+    log!(Debug, "watchdog {} ms", timeout_ms);
 
     // No manifest, no vessel config: nothing for the supervisor to run on.
     let services = manifest.as_ref().map(|m| {
@@ -399,7 +498,14 @@ async fn control(
                 // loses the event, and says so.
                 if EVENTS.try_send(Event { at: t, change }).is_err() {
                     println!("EVENT dropped tick={=u32}", tick);
+                    log!(Warning, "conn event dropped, queue full: {}", change);
                 }
+                record(
+                    change.log_level(),
+                    file!(),
+                    line!(),
+                    format_args!("{change}"),
+                );
             }
             supervision = Some((health, d));
         }
@@ -462,6 +568,7 @@ async fn uplink_task(
             // The compiler checked it; a board that cannot parse it says
             // so and stays off the network rather than guess.
             println!("UPLINK bad endpoint={=str}", router);
+            log!(Error, "uplink: bad endpoint {}", router);
             loop {
                 Timer::after_secs(3600).await;
             }
@@ -469,12 +576,14 @@ async fn uplink_task(
         let builder = zenoh::session!(Config: config);
         if let Ok(session) = builder.connect(endpoint).await {
             println!("UPLINK up endpoint={=str}", router);
+            log!(Info, "uplink up {}", router);
             backoff = BACKOFF_MIN;
             match &identity {
                 Some(id) => select(session.run(), publish_keelson(&session, id, mode)).await,
                 None => select(session.run(), publish_text(&session)).await,
             };
             println!("UPLINK down");
+            log!(Warning, "uplink down");
         }
         Timer::after(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -489,19 +598,22 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     let key = |subject| {
         keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::COXSWAIN)
     };
-    let (Ok(health_key), Ok(conn_key), Ok(event_key), Ok(manifest_key)) = (
+    let (Ok(health_key), Ok(conn_key), Ok(event_key), Ok(manifest_key), Ok(log_key)) = (
         key(keelson::subject::ENTITY_HEALTH),
         key(keelson::subject::CONN_STATE),
         key(keelson::subject::CONN_EVENT),
         key(keelson::subject::MANIFEST),
+        key(keelson::subject::LOG_MESSAGE),
     ) else {
         println!("UPLINK key too long");
+        log!(Error, "uplink: key too long");
         return;
     };
     macro_rules! declare {
         ($key:expr) => {{
             let Ok(ke) = zenoh::keyexpr::new($key.as_str()) else {
                 println!("UPLINK invalid key");
+                log!(Error, "uplink: invalid key {}", $key.as_str());
                 return;
             };
             let Ok(publisher) = session.declare_publisher(ke).finish().await else {
@@ -514,6 +626,7 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     let conn_pub = declare!(conn_key);
     let event_pub = declare!(event_key);
     let manifest_pub = declare!(manifest_key);
+    let log_pub = declare!(log_key);
 
     // A status from before this session is stale: wait for the next one.
     STATUS.reset();
@@ -530,20 +643,42 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
                             return;
                         }
                     }
-                    Err(_) => println!("UPLINK payload over {=usize} bytes", PAYLOAD_MAX),
+                    Err(_) => {
+                        println!("UPLINK payload over {=usize} bytes", PAYLOAD_MAX);
+                        log!(Error, "uplink: payload over {} bytes", PAYLOAD_MAX);
+                    }
                 }
             };
         }
-        let status = match select(EVENTS.receive(), STATUS.wait()).await {
+        // Queued log lines, oldest first, each stamped with when it was
+        // logged and sealed now. One whose put fails stays queued.
+        while let Some(entry) = LOG.lock(|q| q.borrow().front()) {
+            let (logged, t) = CLOCK.lock(|c| {
+                let c = c.borrow();
+                (c.now(entry.at), c.now(now()))
+            });
+            send!(log_pub, t, |w| keelson::log(
+                w,
+                logged,
+                entry.level,
+                entry.text.as_str(),
+                LOG_NAME,
+                entry.file,
+                entry.line
+            ));
+            LOG.lock(|q| q.borrow_mut().ack(&entry));
+        }
+        let status = match select3(EVENTS.receive(), STATUS.wait(), LOG_READY.wait()).await {
             // An event first: stamped with when it happened. One lost to a
             // failed put is gone; the snapshot after it still says where
             // the conn is.
-            Either::First(event) => {
+            Either3::First(event) => {
                 let t = CLOCK.lock(|c| c.borrow().now(event.at));
                 send!(event_pub, t, |w| keelson::conn_event(w, &event.change));
                 continue;
             }
-            Either::Second(status) => status,
+            Either3::Second(status) => status,
+            Either3::Third(()) => continue,
         };
         let Some((health, directive)) = status.supervision else {
             continue;
@@ -586,11 +721,32 @@ async fn sntp_task(stack: Stack<'static>, server: SocketV4) -> ! {
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
     socket.bind(0).expect("a fresh socket binds");
     let remote = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(server.ip)), server.port);
+    let [a, b, c, d] = server.ip;
+    // A failure is a warning once, then debug until a sync succeeds.
+    let mut failing = false;
     loop {
         let wait = match sync_once(&socket, remote).await {
-            Ok(()) => SNTP_POLL,
+            Ok(()) => {
+                failing = false;
+                SNTP_POLL
+            }
             Err(why) => {
                 println!("CLOCK ntp no-sync why={=str}", why);
+                let level = if failing {
+                    Level::Debug
+                } else {
+                    Level::Warning
+                };
+                record(
+                    level,
+                    file!(),
+                    line!(),
+                    format_args!(
+                        "clock: no sync from NTP {a}.{b}.{c}.{d}:{} ({why})",
+                        server.port
+                    ),
+                );
+                failing = true;
                 SNTP_RETRY
             }
         };
@@ -627,7 +783,21 @@ async fn sync_once(socket: &UdpSocket<'_>, remote: IpEndpoint) -> Result<(), &'s
             Err(_) => return Err("bad-reply"),
         };
         let wall = reply.wall_at_arrival(sent.as_nanos(), arrived.as_nanos());
-        CLOCK.lock(|c| c.borrow_mut().sync(ClockSource::Ntp, arrived, wall));
+        let (was, before, taken) = CLOCK.lock(|c| {
+            let mut c = c.borrow_mut();
+            let was = c.status(arrived).source;
+            let before = c.now(arrived);
+            (was, before, c.sync(ClockSource::Ntp, arrived, wall))
+        });
+        let step_ms = (wall
+            - (i128::from(before.seconds) * 1_000_000_000 + i128::from(before.nanos)))
+            / 1_000_000;
+        match (taken, was) {
+            // A better source (GNSS) is in force: nothing changed.
+            (false, _) => {}
+            (true, ClockSource::Unsynced) => log!(Info, "clock: synced by NTP"),
+            (true, _) => log!(Debug, "clock: resynced by NTP, step {} ms", step_ms),
+        }
         println!(
             "CLOCK ntp synced unix_s={=i64}",
             (wall / 1_000_000_000) as i64

@@ -64,8 +64,9 @@ pub fn open_links(
                 SensorRole::Imu => BusSensorKind::YawRate,
                 SensorRole::Power => BusSensorKind::Power,
                 other => {
-                    eprintln!(
-                        "coxswain-hosted: keelson bus {bus_id:?}: sensor {:?} role {other:?} has \
+                    coxswain_hosted::log!(
+                        Warning,
+                        "keelson bus {bus_id:?}: sensor {:?} role {other:?} has \
                          no keelson mapping; not wired",
                         s.name.as_str()
                     );

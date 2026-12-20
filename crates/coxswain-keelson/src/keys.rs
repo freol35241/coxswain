@@ -90,6 +90,8 @@ pub mod subject {
     /// coxswain.ConnEventMsg, one per change of holder, arming or failsafe
     /// cause (D-038). Coxswain-specific.
     pub const CONN_EVENT: &str = "conn_event";
+    /// foxglove.Log: the vessel's log for the operator (D-046).
+    pub const LOG_MESSAGE: &str = "log_message";
 }
 
 pub fn pubsub_key(base_path: &str, entity_id: &str, subject: &str, source_id: &str) -> String {
@@ -235,6 +237,7 @@ mod tests {
         (subject::CONN_STATE, None),
         (subject::MANIFEST, None),
         (subject::CONN_EVENT, None),
+        (subject::LOG_MESSAGE, Some("foxglove.Log")),
     ];
 
     /// `name: type` lines; comments and blank lines skipped.
