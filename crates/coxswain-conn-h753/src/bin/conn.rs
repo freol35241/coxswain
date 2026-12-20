@@ -31,9 +31,15 @@
 //! vessel config, so the supervisor does not run at all; what it should run
 //! on there is an open decision.
 //!
-//! No sensor input and no outputs yet: the estimator never initializes,
-//! and the supervisor sees no position. Lines, for coxswain-xprofile-check's
-//! bench test:
+//! Sensors: each `nmea0183_udp` bus in the manifest gets a task that
+//! listens on its port, drops datagrams from anyone but its pinned
+//! sender, runs the GNSS-over-0183 driver hosted runs (wired by the same
+//! rules, coxswain-drivers' `manifest` feature) and queues what it
+//! decodes, stamped on receipt, for the control loop to ingest at the
+//! next tick. Other bus kinds are not wired yet, and say so at boot. The
+//! uplink publishes the fused state with the status, as hosted's
+//! `location_fix` and `heading_true_north_deg` under `coxswain/estimator`.
+//! No outputs yet. Lines, for coxswain-xprofile-check's bench test:
 //!
 //! ```text
 //! RESET cause=<name>
@@ -97,10 +103,13 @@ use coxswain_conn_h753::reset::{self, Cause};
 use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
 use coxswain_conn_h753::{clocks, entropy, last_words, net, rtt, watchdog};
 use coxswain_contract::{
-    ArmingState, ConnState, EstimatorHealth, HealthLevel, PowerStatus, Timestamp,
+    ArmingState, ConnState, EstimatorHealth, HealthLevel, Measurement, PowerStatus, Timestamp,
+    VesselState,
 };
+use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
+use coxswain_drivers::manifest::gnss0183_config;
 use coxswain_estimator::Estimator;
-use coxswain_manifest::{Bank, CompiledManifest, LogLevel, Selection, SocketV4};
+use coxswain_manifest::{Bank, BusEntry, BusKind, CompiledManifest, LogLevel, Selection, SocketV4};
 use coxswain_supervisor::{Directive, FailsafeCause, Supervisor};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -182,6 +191,17 @@ fn record(level: Level, file: &'static str, line: u32, args: core::fmt::Argument
     }
 }
 
+/// Sensor measurements, from the bus tasks to the control loop, which
+/// ingests them at the next tick. A full queue (the loop stalled) loses
+/// the newest, counted in the log.
+static MEASUREMENTS: Channel<CriticalSectionRawMutex, Measurement, MEASUREMENT_QUEUE> =
+    Channel::new();
+const MEASUREMENT_QUEUE: usize = 32;
+/// How many `nmea0183_udp` buses the firmware can listen on.
+const UDP_BUSES: usize = 2;
+/// The largest datagram taken; an NMEA burst is a few hundred bytes.
+const DATAGRAM_MAX: usize = 1024;
+
 /// The latest status, from the control loop to the uplink.
 static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
 
@@ -192,6 +212,8 @@ struct Status {
     /// The tick's estimator health and supervisor directive; None with no
     /// manifest, where no supervisor runs.
     supervision: Option<(EstimatorHealth, Directive)>,
+    /// The fused state, once the estimator has one.
+    state: Option<VesselState>,
 }
 
 /// Who the node publishes as: from the manifest, for the node's life.
@@ -461,12 +483,19 @@ async fn main(spawner: Spawner) {
             router,
         );
     }
-    let resources = cortex_m::singleton!(: StackResources<3> = StackResources::new()).unwrap();
+    // The uplink's TCP, SNTP's UDP, and one per sensor bus.
+    let resources =
+        cortex_m::singleton!(: StackResources<{ 2 + UDP_BUSES }> = StackResources::new()).unwrap();
     let (stack, runner) = embassy_net::new(device, config, resources, net::seed());
     spawner.spawn(net_task(runner).unwrap());
     spawner.spawn(uplink_task(stack, router, identity, mode).unwrap());
     if let Some(server) = network.and_then(|n| n.ntp) {
         spawner.spawn(sntp_task(stack, server).unwrap());
+    }
+    if let Some(m) = manifest.as_ref() {
+        for bus in m.buses.iter() {
+            open_bus(&spawner, stack, bus, m);
+        }
     }
 
     let timeout_ms = manifest
@@ -505,6 +534,7 @@ async fn control(
     let start = Instant::now();
     let mut late_max = Duration::from_ticks(0);
     let mut tick: u32 = 0;
+    let mut rejection_logged = false;
     loop {
         ticker.next().await;
         tick += 1;
@@ -513,9 +543,24 @@ async fn control(
         let t = now();
 
         let mut supervision = None;
+        let mut fused = None;
         if let Some((estimator, supervisor, watch)) = services.as_mut() {
+            // What the buses decoded since the last tick, in arrival order.
+            while let Ok(m) = MEASUREMENTS.try_receive() {
+                if let Err(rejection) = estimator.handle(&m)
+                    && !rejection_logged
+                {
+                    log!(
+                        Warning,
+                        "measurement rejected (continuing, logged once): {:?}",
+                        rejection
+                    );
+                    rejection_logged = true;
+                }
+            }
             let health = estimator.health(t);
             let state = estimator.state(t);
+            fused = state;
             // No power sensing yet: a non-finite voltage is "no report",
             // which the supervisor treats as no power link.
             let power = PowerStatus {
@@ -573,6 +618,7 @@ async fn control(
                 tick,
                 mode,
                 supervision,
+                state: fused,
             });
         }
 
@@ -649,13 +695,27 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     let key = |subject| {
         keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::COXSWAIN)
     };
-    let (Ok(health_key), Ok(conn_key), Ok(event_key), Ok(manifest_key), Ok(log_key)) = (
+    let fused_key = |subject| {
+        keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::ESTIMATOR)
+    };
+    let (
+        Ok(health_key),
+        Ok(conn_key),
+        Ok(event_key),
+        Ok(manifest_key),
+        Ok(log_key),
+        Ok(fix_key),
+        Ok(heading_key),
+    ) = (
         key(keelson::subject::ENTITY_HEALTH),
         key(keelson::subject::CONN_STATE),
         key(keelson::subject::CONN_EVENT),
         key(keelson::subject::MANIFEST),
         key(keelson::subject::LOG_MESSAGE),
-    ) else {
+        fused_key(keelson::subject::LOCATION_FIX),
+        fused_key(keelson::subject::HEADING_TRUE_NORTH_DEG),
+    )
+    else {
         println!("UPLINK key too long");
         log!(Error, "uplink: key too long");
         return;
@@ -678,6 +738,8 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     let event_pub = declare!(event_key);
     let manifest_pub = declare!(manifest_key);
     let log_pub = declare!(log_key);
+    let fix_pub = declare!(fix_key);
+    let heading_pub = declare!(heading_key);
 
     // A status from before this session is stale: wait for the next one.
     STATUS.reset();
@@ -752,12 +814,141 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
             directive.conn,
             directive.arming
         ));
+        if let Some(state) = &status.state {
+            send!(fix_pub, t, |w| keelson::location_fix(w, t, state));
+            send!(heading_pub, t, |w| keelson::heading_true_north_deg(
+                w, t, state
+            ));
+        }
         send!(manifest_pub, t, |w| keelson::manifest_info(
             w,
             &id.hash,
             id.revision,
             id.self_sufficient
         ));
+    }
+}
+
+/// Starts what reads `bus`, if this firmware can; says so if not.
+fn open_bus(
+    spawner: &Spawner,
+    stack: Stack<'static>,
+    bus: &'static BusEntry,
+    m: &CompiledManifest,
+) {
+    let id = bus.id.as_str();
+    match bus.kind {
+        BusKind::Nmea0183Udp => match gnss0183_config(bus, m.sensors.as_slice()) {
+            Some(config) => match nmea0183_udp_task(stack, bus, config) {
+                Ok(task) => spawner.spawn(task),
+                Err(_) => log!(
+                    Error,
+                    "bus {}: not opened, this firmware listens on at most {} UDP buses",
+                    id,
+                    UDP_BUSES
+                ),
+            },
+            None => log!(
+                Warning,
+                "bus {}: no gnss or heading sensor on it uses driver nmea0183; not opened",
+                id
+            ),
+        },
+        kind => log!(
+            Warning,
+            "bus {}: kind {:?} is not wired on this firmware yet; not opened",
+            id,
+            kind
+        ),
+    }
+}
+
+/// One `nmea0183_udp` bus: datagrams on its port from its pinned sender
+/// (any, unpinned) into the GNSS-over-0183 driver, measurements to the
+/// control loop.
+#[embassy_executor::task(pool_size = UDP_BUSES)]
+async fn nmea0183_udp_task(
+    stack: Stack<'static>,
+    bus: &'static BusEntry,
+    config: gnss0183::Config,
+) -> ! {
+    let id = bus.id.as_str();
+    stack.wait_config_up().await;
+    let mut rx_meta = [PacketMetadata::EMPTY; 8];
+    let mut tx_meta = [PacketMetadata::EMPTY; 1];
+    let mut rx_buf = [0u8; 4 * DATAGRAM_MAX];
+    let mut tx_buf = [0u8; 0];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    if socket.bind(bus.listen_port).is_err() {
+        log!(
+            Error,
+            "bus {}: cannot listen on UDP {}",
+            id,
+            bus.listen_port
+        );
+        loop {
+            Timer::after_secs(3600).await;
+        }
+    }
+    log!(Info, "bus {}: listening on UDP {}", id, bus.listen_port);
+    let pinned = bus
+        .source_ip
+        .map(|ip| IpAddress::Ipv4(Ipv4Address::from(ip)));
+    let mut driver = Gnss0183Driver::new(config);
+    let (mut foreign, mut bad, mut full) = (0u32, 0u32, 0u32);
+    let mut buf = [0u8; DATAGRAM_MAX];
+    loop {
+        let Ok((n, meta)) = socket.recv_from(&mut buf).await else {
+            continue;
+        };
+        if pinned.is_some_and(|ip| meta.endpoint.addr != ip) {
+            // D-014: only the pinned sender is this bus.
+            foreign += 1;
+            if foreign == 1 || foreign.is_multiple_of(100) {
+                log!(
+                    Warning,
+                    "bus {}: dropped a datagram from {}, not the pinned sender; {} so far",
+                    id,
+                    meta.endpoint.addr,
+                    foreign
+                );
+            }
+            continue;
+        }
+        // Stamped on receipt: every sentence in it was sent together.
+        let at = now();
+        for &byte in &buf[..n] {
+            match driver.push(byte, at) {
+                Some(Ok(batch)) => {
+                    for m in batch.iter() {
+                        if MEASUREMENTS.try_send(*m).is_err() {
+                            full += 1;
+                            if full == 1 || full.is_multiple_of(100) {
+                                log!(
+                                    Warning,
+                                    "bus {}: measurement queue full, {} dropped so far",
+                                    id,
+                                    full
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    bad += 1;
+                    if bad == 1 || bad.is_multiple_of(100) {
+                        log!(
+                            Warning,
+                            "bus {}: sentence rejected ({:?}), {} so far",
+                            id,
+                            e,
+                            bad
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
     }
 }
 

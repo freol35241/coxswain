@@ -62,6 +62,9 @@ publish = false
 [dependencies]
 coxswain-contract = { path = "../coxswain-contract" }
 coxswain-estimator = { path = "../coxswain-estimator" }
+# The sensor drivers, configured from the manifest as hosted does (the
+# `manifest` feature): GNSS and heading over NMEA 0183 on UDP so far.
+coxswain-drivers = { path = "../coxswain-drivers", features = ["manifest"] }
 coxswain-manifest = { path = "../coxswain-manifest" }
 coxswain-supervisor = { path = "../coxswain-supervisor" }
 coxswain-keelson-wire = { path = "../coxswain-keelson-wire" }

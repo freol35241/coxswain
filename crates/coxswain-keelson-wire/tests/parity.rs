@@ -375,3 +375,50 @@ fn log_matches_the_hosted_encoding() {
         }
     }
 }
+
+#[test]
+fn state_matches_the_hosted_encoding() {
+    use coxswain_contract::{BodyVelocity, GeoPoint, Pose, Timestamp, VesselState};
+    use coxswain_keelson::state_messages;
+    use coxswain_keelson_wire::{heading_true_north_deg, location_fix};
+    let mut covariance = [[0.0; 6]; 6];
+    covariance[0][0] = 1.5;
+    covariance[1][1] = 2.25;
+    covariance[0][1] = -0.25;
+    covariance[1][0] = -0.25;
+    for (lat, lon, psi) in [
+        (57.7, 11.9, 0.3),
+        (-33.9, -151.2, -0.1),
+        (0.0, 0.0, 0.0),
+        (12.0, 0.0, 7.0),
+        (1.0, 2.0, -6.4),
+    ] {
+        let s = VesselState {
+            t: Timestamp::from_nanos(5),
+            pose: Pose {
+                position: GeoPoint {
+                    lat_rad: f64::to_radians(lat),
+                    lon_rad: f64::to_radians(lon),
+                },
+                heading_rad: psi,
+            },
+            velocity: BodyVelocity {
+                surge_mps: 1.0,
+                sway_mps: 0.0,
+                yaw_rate_radps: 0.0,
+            },
+            covariance,
+        };
+        let (fix, heading) = state_messages(t_wall(), &s);
+        assert_eq!(
+            sealed(|w| location_fix(w, T, &s)),
+            envelope(fix.encode_to_vec()),
+            "{lat} {lon}"
+        );
+        assert_eq!(
+            sealed(|w| heading_true_north_deg(w, T, &s)),
+            envelope(heading.encode_to_vec()),
+            "{psi}"
+        );
+    }
+}

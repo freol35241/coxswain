@@ -40,4 +40,5 @@ pub use proto::coxswain::conn_event_msg::Cause as ConnEventCause;
 pub use station::StationClient;
 pub use telemetry::{
     IoHealth, IoSource, SupervisorHealth, TelemetryPublisher, health_message, log_message,
+    state_messages,
 };

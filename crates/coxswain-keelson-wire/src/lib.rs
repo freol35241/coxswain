@@ -12,6 +12,8 @@
 //! - `conn_state`: `coxswain.ConnStateMsg`.
 //! - `manifest`: `coxswain.ManifestInfo`.
 //! - `conn_event`: `coxswain.ConnEventMsg`, on each conn change.
+//! - `location_fix` and `heading_true_north_deg`: the fused state, under
+//!   `coxswain/estimator`.
 //! - `log_message`: `foxglove.Log`, the node's log for the operator (D-046),
 //!   queued in a [`LogQueue`] until the uplink can send it.
 //!
@@ -27,7 +29,7 @@ pub mod sntp;
 
 use core::fmt::Write as _;
 
-use coxswain_contract::{ArmingState, ConnState, EstimatorHealth, HealthLevel};
+use coxswain_contract::{ArmingState, ConnState, EstimatorHealth, HealthLevel, VesselState};
 use coxswain_supervisor::{Directive, FailsafeCause};
 
 pub use clock::{ClockSource, ClockStatus, WallClock, WallTime};
@@ -42,7 +44,12 @@ pub mod subject {
     pub const CONN_EVENT: &str = "conn_event";
     pub const MANIFEST: &str = "manifest";
     pub const LOG_MESSAGE: &str = "log_message";
+    pub const LOCATION_FIX: &str = "location_fix";
+    pub const HEADING_TRUE_NORTH_DEG: &str = "heading_true_north_deg";
 }
+
+/// The fused state's source id, as hosted's `device_source_id("estimator")`.
+pub const ESTIMATOR: &str = "coxswain/estimator";
 
 /// The source id the vessel publishes its own telemetry under.
 pub const COXSWAIN: &str = "coxswain";
@@ -396,6 +403,41 @@ pub fn conn_state(
 }
 
 /// `coxswain.ConnEventMsg`: one conn change (D-038).
+/// `foxglove.LocationFix` of the fused state, as hosted's `publish_state`:
+/// stamped `t`, no altitude, the position block of the state covariance
+/// in ENU, marked approximated.
+pub fn location_fix(w: &mut Writer<'_>, t: WallTime, s: &VesselState) -> Result<(), Overflow> {
+    let c = &s.covariance;
+    // NED [n, e] to ENU, as coxswain-keelson's `ned_cov_to_enu`.
+    let enu = [
+        c[1][1], c[1][0], 0.0, //
+        c[0][1], c[0][0], 0.0, //
+        0.0, 0.0, 0.0,
+    ];
+    // prost writes fields by number, so the timestamp, declared first in
+    // LocationFix.proto, goes last (6; frame_id, 7, is empty).
+    w.double(1, s.pose.position.lat_rad.to_degrees())?;
+    w.double(2, s.pose.position.lon_rad.to_degrees())?;
+    w.packed_doubles(4, &enu)?;
+    // PositionCovarianceType::APPROXIMATED.
+    w.enumeration(5, 1)?;
+    w.message(6, |w| timestamp(w, t))
+}
+
+/// `keelson.TimestampedFloat` of the fused heading, degrees in [0, 360).
+pub fn heading_true_north_deg(
+    w: &mut Writer<'_>,
+    t: WallTime,
+    s: &VesselState,
+) -> Result<(), Overflow> {
+    let deg = s.pose.heading_rad.to_degrees();
+    // f64::rem_euclid, which core does not have.
+    let r = deg % 360.0;
+    let deg = if r < 0.0 { r + 360.0 } else { r };
+    w.message(1, |w| timestamp(w, t))?;
+    w.float(2, deg as f32)
+}
+
 pub fn conn_event(w: &mut Writer<'_>, c: &ConnChange) -> Result<(), Overflow> {
     let (held, holder) = match c.conn {
         ConnState::Unheld => (false, 0),

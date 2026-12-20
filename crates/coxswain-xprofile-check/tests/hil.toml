@@ -1,0 +1,79 @@
+# The HIL bench vessel (TASKS Phase 8): a conn node whose only sensors are
+# a GNSS receiver and a heading sensor, both NMEA 0183 over UDP from the
+# bench host, where a simulator plays the boat (tests/h753_sensors.rs).
+# The estimator parameters are the example vessel's.
+
+[manifest]
+schema_version = 14
+vessel_id      = "hil-bench-01"
+name           = "HIL bench"
+revision       = 1
+author         = "coxswain"
+date           = "2026-12-20"
+
+[conn_node]
+board           = "nucleo-h753zi"
+watchdog_ms     = 250
+self_sufficient = true
+
+[geometry]
+origin = "midship_waterline"
+
+[[bus]]
+id   = "sim_udp"
+kind = "nmea0183_udp"
+port = "eth0"
+[bus.nmea0183_udp]
+listen_port = 10110
+source_ip   = "10.10.20.1"   # the bench host; the board drops anyone else
+segment     = "conn"         # a cable straight to the host
+checksum    = "required"
+
+[[sensor]]
+id      = "sim_gnss"
+role    = "gnss"
+driver  = "nmea0183"
+bus     = "sim_udp"
+license = "inner_loop"
+pos     = [0.0, 0.0, 0.0]
+[sensor.nmea0183]
+talkers   = ["GP"]
+sentences = ["GGA", "HDT"]
+
+[[sensor]]
+id      = "sim_heading"
+role    = "heading"
+driver  = "nmea0183"
+bus     = "sim_udp"
+license = "inner_loop"
+[sensor.nmea0183]
+talkers   = ["GP"]
+sentences = ["GGA", "HDT"]
+
+[estimator]
+model   = "fossen_3dof"
+gnss    = ["sim_gnss"]
+heading = ["sim_heading"]
+[estimator.params]
+mass_kg   = 210.0
+izz_kg_m2 = 118.1
+x_udot    = -18.0
+y_vdot    = -72.8
+n_rdot    = -2.9
+y_rdot    = -18.5
+n_vdot    = -36.5
+x_u       = -35.0
+y_v       = -46.1
+n_r       = -19.5
+y_uv      = -80.2
+y_ur      = 46.3
+n_uv      = -12.6
+n_ur      = -82.7
+
+[supervisor]
+claimant_heartbeat_ms      = 1000
+stream_stale_ms            = 500
+conn_grant_default         = "none"
+position_degraded_after_ms = 3000
+low_voltage_v              = 12.4
+critical_voltage_v         = 11.8

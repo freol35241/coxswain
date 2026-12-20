@@ -25,3 +25,7 @@ zenoh = "1.10"
 coxswain-keelson = { path = "../coxswain-keelson" }
 coxswain-contract = { path = "../coxswain-contract" }
 prost = "0.14"
+# tests/h753_sensors.rs: the simulated boat the board's sensors measure,
+# and the driver's UERE its GGA lines are scaled by.
+coxswain-sim = { path = "../coxswain-sim" }
+coxswain-drivers = { path = "../coxswain-drivers" }
