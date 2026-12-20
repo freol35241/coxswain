@@ -34,8 +34,10 @@ pub use control::{
 pub use convert::{ned_cov_to_enu, wall_to_proto};
 pub use emergency_stop::{EmergencyCall, EmergencyLatch};
 pub use error::Error;
-pub use observer::{ConnEventUpdate, HealthUpdate, Observer, StateUpdate};
+pub use observer::{ConnEventUpdate, HealthUpdate, LogUpdate, Observer, StateUpdate};
 pub use proto::coxswain::Failsafe;
 pub use proto::coxswain::conn_event_msg::Cause as ConnEventCause;
 pub use station::StationClient;
-pub use telemetry::{IoHealth, IoSource, SupervisorHealth, TelemetryPublisher, health_message};
+pub use telemetry::{
+    IoHealth, IoSource, SupervisorHealth, TelemetryPublisher, health_message, log_message,
+};

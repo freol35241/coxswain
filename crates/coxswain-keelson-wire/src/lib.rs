@@ -11,6 +11,9 @@
 //!   `conn_node` source with the clock and the boot mode.
 //! - `conn_state`: `coxswain.ConnStateMsg`.
 //! - `manifest`: `coxswain.ManifestInfo`.
+//! - `conn_event`: `coxswain.ConnEventMsg`, on each conn change.
+//! - `log_message`: `foxglove.Log`, the node's log for the operator (D-046),
+//!   queued in a [`LogQueue`] until the uplink can send it.
 //!
 //! Every message goes out sealed in a `core.Envelope` stamped by
 //! [`WallClock`].
@@ -18,6 +21,7 @@
 
 mod clock;
 mod conn_watch;
+mod log;
 mod pb;
 pub mod sntp;
 
@@ -28,6 +32,7 @@ use coxswain_supervisor::{Directive, FailsafeCause};
 
 pub use clock::{ClockSource, ClockStatus, WallClock, WallTime};
 pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
+pub use log::{LOG_TEXT_MAX, Level, LogEntry, LogQueue, log};
 pub use pb::{Overflow, Writer};
 
 /// Subjects, as coxswain-keelson's `keys::subject` names them.
@@ -36,6 +41,7 @@ pub mod subject {
     pub const CONN_STATE: &str = "conn_state";
     pub const CONN_EVENT: &str = "conn_event";
     pub const MANIFEST: &str = "manifest";
+    pub const LOG_MESSAGE: &str = "log_message";
 }
 
 /// The source id the vessel publishes its own telemetry under.
@@ -56,9 +62,59 @@ impl<const N: usize> Text<N> {
     }
 
     pub fn as_str(&self) -> &str {
-        // Only whole &strs are ever copied in, so this is valid UTF-8.
+        // Only whole &strs, or their prefixes cut at a char boundary, are
+        // ever copied in, so this is valid UTF-8.
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
+
+    /// `args`, or as much of it as fits ending in `...`: never fails, for
+    /// text a reader only needs the start of.
+    pub fn truncated(args: core::fmt::Arguments<'_>) -> Self {
+        struct Cut<'a, const N: usize> {
+            text: &'a mut Text<N>,
+            cut: bool,
+        }
+        impl<const N: usize> core::fmt::Write for Cut<'_, N> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                if self.cut {
+                    return Ok(());
+                }
+                let room = N - self.text.len;
+                let take = if s.len() <= room {
+                    s.len()
+                } else {
+                    self.cut = true;
+                    floor_char_boundary(s, room)
+                };
+                self.text.buf[self.text.len..self.text.len + take]
+                    .copy_from_slice(&s.as_bytes()[..take]);
+                self.text.len += take;
+                Ok(())
+            }
+        }
+        let mut text = Self::new();
+        let mut cut = Cut {
+            text: &mut text,
+            cut: false,
+        };
+        let _ = core::fmt::Write::write_fmt(&mut cut, args);
+        if cut.cut && N >= 3 {
+            let keep = floor_char_boundary(text.as_str(), N - 3);
+            text.len = keep;
+            text.buf[keep..keep + 3].copy_from_slice(b"...");
+            text.len += 3;
+        }
+        text
+    }
+}
+
+/// The largest index at most `at` that starts a char of `s`.
+fn floor_char_boundary(s: &str, at: usize) -> usize {
+    let mut i = at.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 impl<const N: usize> Default for Text<N> {

@@ -1,13 +1,14 @@
-# Coxswain Vessel Manifest: Schema Draft v0.14
+# Coxswain Vessel Manifest: Schema Draft v0.15
 
 The manifest is the per-vessel statement of what exists, where it terminates, and what
 the estimator is licensed to trust. It is authored as TOML, validated and compiled
 host-side to a signed, CRC-protected binary blob (postcard), and written to an A/B flash
 region on the conn node during commissioning. The firmware treats it as pure data.
 
-Doc revision is v0.14. The wire-facing `manifest.schema_version` bumps 12 -> 13
-for the `[keelson]` section, which takes the base path from `[manifest]` and
-adds `connect`, and for `[conn_node.network]` (D-045). Version 12 added seven optional `fossen_3dof` parameters, sway-yaw added mass and the
+Doc revision is v0.15. The wire-facing `manifest.schema_version` bumps 13 -> 14
+for `[keelson] log_level` (D-046). Version 13 added the `[keelson]` section,
+which took the base path from `[manifest]` and added `connect`, and
+`[conn_node.network]` (D-045). Version 12 added seven optional `fossen_3dof` parameters, sway-yaw added mass and the
 lift that grows with speed (D-042); absent, each is zero. Version 11 added
 `[[claimant]] caller` and `may_reset`, `[helm]`, and
 `[supervisor] stream_stale_ms` (D-041). Version 10 added
@@ -47,7 +48,7 @@ Design rules encoded in this schema:
 # ============================================================
 
 [manifest]
-schema_version = 13         # firmware refuses unknown major versions
+schema_version = 14         # firmware refuses unknown major versions
 vessel_id      = "example-vessel-01"
 name           = "Example"
 revision       = 7          # monotonically increasing per vessel
@@ -81,6 +82,8 @@ self_sufficient = true               # declared, compiler-checked (D-034)
 #                                    # as the entity (D-038); the default
 # connect   = "tcp/10.10.20.1:7447"  # zenoh router; hosted's --connect wins.
 #                                    # Required with [conn_node.network]
+# log_level = "info"                 # least severe line on log_message:
+#                                    # debug | info | warning | error (D-046)
 
 # ------------------------------------------------------------
 # Geometry: the body frame's named reference point (D-033). Descriptive
@@ -524,7 +527,8 @@ max_yaw_nm         = 60.0
   `port`. A keelson effector's `[effector.output]` table is present and empty
 - `[keelson] base_path` is non-empty chunks separated by `/`, none starting
   with `@` and none containing `*`, `$`, `?` or `#` (D-038). `connect` is a
-  zenoh endpoint `<protocol>/<address>` of at most 32 bytes
+  zenoh endpoint `<protocol>/<address>` of at most 32 bytes. `log_level` is
+  one of `debug`, `info`, `warning`, `error` (D-046)
 - `[conn_node.network]` is refused on `board = "hosted"`. Its `address` is an
   IPv4 literal with a prefix of 8 to 30, neither the subnet's network nor its
   broadcast address; `gateway` is another host on that subnet. With it,

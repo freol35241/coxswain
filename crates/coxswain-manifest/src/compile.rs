@@ -17,13 +17,13 @@ use coxswain_cyphal::{NODE_ID_MAX, SUBJECT_ID_MAX};
 use crate::toml_model::{
     BusKindToml, BusToml, ChecksumToml, ClaimantToml, ConnGrantToml, EffectorOutputToml,
     EffectorToml, EstimatorToml, FailsafeToml, FunctionToml, GeofenceActionToml, GeofenceToml,
-    LicenseToml, ManifestToml, PwmCalibrationToml, RcToml, RoleToml, SensorToml,
+    LicenseToml, LogLevelToml, ManifestToml, PwmCalibrationToml, RcToml, RoleToml, SensorToml,
 };
 use crate::types::{
     ActuatorFailsafe, ActuatorFunction, ActuatorNodeEntry, BusEntry, BusKind, ChecksumMode,
     CompiledManifest, ConnNodeEntry, EffectorEntry, EffectorOutput, FixedStr32, HelmEntry,
-    KeelsonEntry, NetworkEntry, Nmea0183Quirks, Nmea2000Quirks, PwmCalibration, RcClaimantEntry,
-    RcEntry, SCHEMA_VERSION, SensorEntry, SocketV4, StationEntry,
+    KeelsonEntry, LogLevel, NetworkEntry, Nmea0183Quirks, Nmea2000Quirks, PwmCalibration,
+    RcClaimantEntry, RcEntry, SCHEMA_VERSION, SensorEntry, SocketV4, StationEntry,
 };
 
 /// Board profiles (D-016): the ports a manifest may reference. A sensor's
@@ -811,9 +811,17 @@ fn build_keelson(m: &ManifestToml) -> Result<KeelsonEntry, ValidateError> {
             Some(FixedStr32::new(connect).ok_or_else(|| invalid("longer than 32 bytes"))?)
         }
     };
+    let log_level = match section.and_then(|k| k.log_level) {
+        None => LogLevel::default(),
+        Some(LogLevelToml::Debug) => LogLevel::Debug,
+        Some(LogLevelToml::Info) => LogLevel::Info,
+        Some(LogLevelToml::Warning) => LogLevel::Warning,
+        Some(LogLevelToml::Error) => LogLevel::Error,
+    };
     Ok(KeelsonEntry {
         base_path: fx("keelson.base_path", base_path)?,
         connect,
+        log_level,
     })
 }
 

@@ -72,8 +72,9 @@ impl BusRecorder {
             .map(|w| w.write_record(acquired_at, &self.buf));
         if let Some(Err(e)) = result {
             if !self.error_logged {
-                eprintln!(
-                    "coxswain-hosted: bus {:?}: --record-nmea write failed, recording disabled \
+                coxswain_hosted::log!(
+                    Warning,
+                    "bus {:?}: --record-nmea write failed, recording disabled \
                      (continuing): {e}",
                     self.bus_id
                 );

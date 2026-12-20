@@ -72,8 +72,9 @@ pub fn spawn_reader(
             {
                 dropped += 1;
                 if dropped == 1 || dropped.is_multiple_of(100) {
-                    eprintln!(
-                        "coxswain-hosted: bus {bus_id:?}: dropped datagram from {addr} \
+                    coxswain_hosted::log!(
+                        Warning,
+                        "bus {bus_id:?}: dropped datagram from {addr} \
                          not matching the pinned source_ip (D-014); {dropped} dropped so far"
                     );
                 }

@@ -177,6 +177,14 @@ fn network_and_sntp_from_the_manifest_on_nucleo_h753() {
         "raw output:\n{raw}"
     );
     assert!(raw.contains("CLOCK ntp synced"), "raw output:\n{raw}");
+    // D-046: the first sync is an info line, the network one says where
+    // its address came from.
+    assert!(
+        raw.contains("LOG info clock: synced by NTP")
+            && raw
+                .contains("LOG info network 10.10.20.3/24 (manifest), router tcp/10.10.20.1:7447"),
+        "raw output:\n{raw}"
+    );
     let peers = peers.lock().unwrap();
     assert!(!peers.is_empty());
     assert!(

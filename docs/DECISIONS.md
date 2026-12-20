@@ -1409,3 +1409,39 @@ Two kinds of setting were in play, and they go to two places:
 Rejected: one `[conn_node.network]` holding the router too. The router is
 the Keelson adapter's, which hosted has as well; putting it under the conn
 node would have made a second, H7-only place for adapter settings.
+
+## D-046: The vessel's log goes on Keelson `log_message`, curated, at a manifest level
+
+Status: accepted (2026-12-20). Manifest schema 13 -> 14.
+
+A deployed conn node has no probe attached, so RTT says nothing to anyone,
+and hosted's stderr is only as far away as the machine it runs on. The
+operator needs the vessel's own account of itself where the rest of its
+telemetry is:
+
+- **Keelson's `log_message`, as `foxglove.Log`.** Keelson registers the
+  subject; Foxglove and any Keelson consumer read it with no extra
+  tooling. Under the `coxswain` source, from the board and hosted alike,
+  `name` telling which (`coxswain-conn-h753`, `coxswain-hosted`), `file`
+  and `line` where it was logged.
+- **Curated text, not the debug stream.** Lines written for the operator:
+  boot (reset cause, manifest, mode), network, uplink up and down, clock
+  sync and NTP trouble, conn changes, and the errors that were stderr
+  lines on hosted. defmt's stream stays on the probe: it decodes only
+  with the exact firmware image, which no consumer has.
+- **Queued, never waiting.** A line is formatted and queued where it
+  happens, the control loop included, and sent when the uplink can, stamped
+  with when it was logged; the envelope says when it was sent. The queue
+  (32 lines on the board, 256 on hosted) keeps the newest, counts what it
+  dropped, and says so first. A line leaves only once its put succeeded,
+  so one logged during an outage the queue can hold arrives after it. The
+  board without a manifest has no identity to publish under and queues
+  nothing.
+- **A level in the manifest.** `[keelson] log_level` (debug, info, warning,
+  error; info by default) is the least severe line put on the bus. The
+  local log, RTT or stderr, keeps every line regardless. It is a Keelson
+  setting because it only governs what Keelson carries.
+
+Open: the last words of a node that crashes, held in RAM across the reset
+and published on the next boot. A panic today halts on the probe.
+
