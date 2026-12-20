@@ -35,6 +35,7 @@ pub fn clocks() -> embassy_stm32::Config {
 }
 
 /// Boot-time manifest bank selection (D-013, D-017) over the H7's flash.
+pub mod helm;
 pub mod boot {
     use coxswain_manifest::{CompiledManifest, ReadError, Selection};
 
@@ -591,6 +592,7 @@ pub mod uplink {
     use core::cell::{Cell, UnsafeCell};
     use core::net::SocketAddr;
 
+    use core::mem::MaybeUninit;
     use embassy_net::tcp::{TcpReader, TcpSocket, TcpWriter};
     use embassy_net::{IpAddress, IpEndpoint, Stack};
     use embedded_io_async::{Read, Write};
@@ -598,9 +600,10 @@ pub mod uplink {
         Endpoint, LinkError, ZLink, ZLinkInfo, ZLinkManager, ZLinkRx, ZLinkTx,
     };
     use zenoh_nostd::session::zenoh::storage::RawOrBox;
+
     use zenoh_nostd::session::{
         FixedCapacityGetCallbacks, FixedCapacityQueryableCallbacks, FixedCapacitySubCallbacks,
-        TransportLinkManager, ZSessionConfig,
+        Resources, Session, SessionBuilder, TransportLinkManager, ZSessionConfig,
     };
 
     /// zenoh's batch size on this link, and the size of each TCP buffer.
@@ -814,6 +817,82 @@ pub mod uplink {
 
         fn buff(&self) -> [u8; MTU] {
             [0; MTU]
+        }
+    }
+
+    /// Static storage for one session at a time. Serving queries takes a
+    /// `'static` session (zenoh-nostd), but the uplink opens a new one on
+    /// every reconnect, and a session must be dropped to give its TCP
+    /// socket and link buffers back: zenoh-nostd's own static builder can
+    /// be used once only and never drops. This one is opened, closed, and
+    /// opened again.
+    pub struct SessionSlot {
+        resources: UnsafeCell<MaybeUninit<Resources<'static, Config>>>,
+        session: UnsafeCell<MaybeUninit<Session<'static, Config>>>,
+    }
+
+    // SAFETY: only the uplink task touches it (see `open`).
+    unsafe impl Sync for SessionSlot {}
+
+    impl Default for SessionSlot {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SessionSlot {
+        pub const fn new() -> Self {
+            Self {
+                resources: UnsafeCell::new(MaybeUninit::uninit()),
+                session: UnsafeCell::new(MaybeUninit::uninit()),
+            }
+        }
+
+        /// Connects a session in the slot.
+        ///
+        /// # Safety
+        ///
+        /// One task only, and one session at a time: after a successful
+        /// open, `close` must be called before the next `open`, and nothing
+        /// that borrows the session (a query, a future, a subscriber) may
+        /// be alive when it is.
+        pub async unsafe fn open(
+            &'static self,
+            config: &'static Config,
+            endpoint: Endpoint<'_>,
+        ) -> Option<&'static Session<'static, Config>> {
+            // SAFETY: the slot is empty (the caller's contract), so these
+            // are the only references to it.
+            let resources = unsafe { (*self.resources.get()).write(Resources::default()) };
+            match SessionBuilder::new(resources, config)
+                .connect(endpoint)
+                .await
+            {
+                Ok(session) => Some(unsafe { (*self.session.get()).write(session) }),
+                Err(_) => {
+                    // SAFETY: the failed builder borrowed the resources
+                    // only for the attempt.
+                    unsafe { (*self.resources.get()).assume_init_drop() };
+                    None
+                }
+            }
+        }
+
+        /// Drops the open session and its resources, which gives the link
+        /// back.
+        ///
+        /// # Safety
+        ///
+        /// After a successful `open` only, with nothing borrowing the
+        /// session left (see `open`).
+        pub unsafe fn close(&'static self) {
+            // SAFETY: both are initialized and unborrowed (the caller's
+            // contract); the session borrows the resources, so it goes
+            // first.
+            unsafe {
+                (*self.session.get()).assume_init_drop();
+                (*self.resources.get()).assume_init_drop();
+            }
         }
     }
 }

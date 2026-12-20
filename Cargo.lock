@@ -444,6 +444,7 @@ name = "coxswain-keelson"
 version = "0.1.0"
 dependencies = [
  "coxswain-contract",
+ "coxswain-core",
  "coxswain-n2k",
  "prost",
  "prost-build",

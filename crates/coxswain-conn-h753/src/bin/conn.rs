@@ -98,9 +98,10 @@ use zenoh_nostd::session::zenoh;
 use zenoh_nostd::session::{Endpoint, Session};
 
 use coxswain_conn_h753::boot::{self, hex, reason};
+use coxswain_conn_h753::helm::{self, Helm};
 use coxswain_conn_h753::node::{self, Mode};
 use coxswain_conn_h753::reset::{self, Cause};
-use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
+use coxswain_conn_h753::uplink::{Config, SessionSlot, TcpLinkManager};
 use coxswain_conn_h753::{clocks, entropy, last_words, net, rtt, usart3, watchdog};
 use coxswain_contract::{
     ArmingState, BoundedList, ConnState, EstimatorHealth, HealthLevel, MAX_EFFECTORS, Measurement,
@@ -240,6 +241,8 @@ struct Status {
 struct Identity {
     base_path: &'static str,
     entity_id: &'static str,
+    /// What the command interfaces are served on (helm.rs).
+    rpc_key: &'static str,
     hash: [u8; 32],
     revision: u32,
     self_sufficient: bool,
@@ -366,6 +369,16 @@ async fn main(spawner: Spawner) {
         (Selection::Active { hash, .. }, Some(m)) => Some(Identity {
             base_path: m.keelson.base_path.as_str(),
             entity_id: m.vessel_id.as_str(),
+            rpc_key: {
+                let key = cortex_m::singleton!(: Text<{ helm::KEY_MAX }> = Text::new()).unwrap();
+                let _ = write!(
+                    key,
+                    "{}/@v0/{}/@rpc/**",
+                    m.keelson.base_path.as_str(),
+                    m.vessel_id.as_str()
+                );
+                key.as_str()
+            },
             hash,
             revision: m.revision,
             self_sufficient: m.conn_node.self_sufficient,
@@ -531,9 +544,20 @@ async fn main(spawner: Spawner) {
 
     // No manifest, no vessel config: nothing for the supervisor to run on.
     let services = manifest.as_ref().map(|m| {
-        let core = Core::new(&node::vessel_config(m, mode));
+        let mut core = Core::new(&node::vessel_config(m, mode));
+        let at = now();
+        let wall = CLOCK.lock(|c| c.borrow().now(at));
+        // A manifest whose stations the core cannot register has no
+        // command path: the vessel still runs, and says why.
+        let helm = match Helm::new(m, &mut core, at, wall) {
+            Ok(helm) => Some(helm),
+            Err(e) => {
+                log!(Error, "commands: registering the stations failed: {:?}", e);
+                None
+            }
+        };
         let watch = ConnWatch::new(core.conn(), core.arming());
-        (core, watch)
+        (core, watch, helm)
     });
 
     interrupt::UART4.set_priority(Priority::P6);
@@ -549,7 +573,7 @@ async fn net_task(mut runner: Runner<'static, net::Device>) -> ! {
 #[embassy_executor::task]
 async fn control(
     mut wdg: IndependentWatchdog<'static, IWDG1>,
-    mut services: Option<(Core, ConnWatch)>,
+    mut services: Option<(Core, ConnWatch, Option<Helm>)>,
     mode: Mode,
     cause: Cause,
 ) {
@@ -567,7 +591,7 @@ async fn control(
 
         let mut supervision = None;
         let mut fused = None;
-        if let Some((core, watch)) = services.as_mut() {
+        if let Some((core, watch, helm)) = services.as_mut() {
             // What the buses decoded since the last tick, in arrival order.
             while let Ok(m) = MEASUREMENTS.try_receive() {
                 if let Err(rejection) = core.ingest(&m)
@@ -579,6 +603,24 @@ async fn control(
                         rejection
                     );
                     rejection_logged = true;
+                }
+            }
+            // The owner's streams, then the calls, in arrival order.
+            if let Some(helm) = helm.as_mut() {
+                while let Ok(sample) = helm::SAMPLES.try_receive() {
+                    helm.sample(sample, core, t);
+                }
+                while let Ok((seq, call)) = helm::CALLS.try_receive() {
+                    let wall = CLOCK.lock(|c| c.borrow().now(t));
+                    let (answer, trigger) = helm.handle(call, core, t, wall);
+                    let _ = helm::ANSWERS.try_send((seq, answer));
+                    if let Some(trigger) = trigger
+                        && let Some(change) = watch.after(trigger, core.conn(), core.arming())
+                    {
+                        helm.conn_changed(core, wall);
+                        conn_changed(tick, t, change);
+                    }
+                    helm::publish_streams(helm);
                 }
             }
             // Without an actuator link's reports the core keeps "no
@@ -600,24 +642,16 @@ async fn control(
                 );
             }
             if let Some(change) = watch.after_tick(&d) {
-                println!(
-                    "EVENT tick={=u32} cause={=str} failsafe={=str}",
-                    tick,
-                    cause_name(change.cause),
-                    failsafe_name(change.failsafe),
-                );
-                // Never waits: a full queue (the uplink down that long)
-                // loses the event, and says so.
-                if EVENTS.try_send(Event { at: t, change }).is_err() {
-                    println!("EVENT dropped tick={=u32}", tick);
-                    log!(Warning, "conn event dropped, queue full: {}", change);
+                if let Some(helm) = helm.as_mut() {
+                    let wall = CLOCK.lock(|c| c.borrow().now(t));
+                    helm.conn_changed(core, wall);
+                    helm::publish_streams(helm);
                 }
-                record(
-                    change.log_level(),
-                    file!(),
-                    line!(),
-                    format_args!("{change}"),
-                );
+                conn_changed(tick, t, change);
+            }
+            if let Some(helm) = helm.as_mut() {
+                let wall = CLOCK.lock(|c| c.borrow().now(t));
+                helm.after_tick(core, t, wall);
             }
             supervision = Some((health, d));
         }
@@ -682,7 +716,8 @@ async fn uplink_task(
     mode: Mode,
 ) -> ! {
     stack.wait_config_up().await;
-    let config = Config::new(TcpLinkManager::new(stack));
+    let config = cortex_m::singleton!(: Config = Config::new(TcpLinkManager::new(stack))).unwrap();
+    static SESSION: SessionSlot = SessionSlot::new();
     let mut backoff = BACKOFF_MIN;
     loop {
         let Ok(endpoint) = Endpoint::try_from(router) else {
@@ -694,17 +729,32 @@ async fn uplink_task(
                 Timer::after_secs(3600).await;
             }
         };
-        let builder = zenoh::session!(Config: config);
-        if let Ok(session) = builder.connect(endpoint).await {
+        // SAFETY: the one task that opens it, and every session it opened
+        // is closed below before the next open.
+        if let Some(session) = unsafe { SESSION.open(config, endpoint) }.await {
             println!("UPLINK up endpoint={=str}", router);
             log!(Info, "uplink up {}", router);
             backoff = BACKOFF_MIN;
             match &identity {
-                Some(id) => select(session.run(), publish_keelson(&session, id, mode)).await,
-                None => select(session.run(), publish_text(&session)).await,
+                Some(id) => {
+                    select3(
+                        session.run(),
+                        publish_keelson(session, id, mode),
+                        helm::serve(session, id.rpc_key, id.base_path, id.entity_id, helm_log),
+                    )
+                    .await;
+                }
+                None => {
+                    select(session.run(), publish_text(session)).await;
+                }
             };
             println!("UPLINK down");
             log!(Warning, "uplink down");
+            // Every future that borrowed the session ended with the
+            // select; the queries it left queued go now.
+            helm::drop_queries();
+            // SAFETY: opened above, and nothing borrows it any more.
+            unsafe { SESSION.close() };
         }
         Timer::after(backoff).await;
         backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -851,6 +901,34 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
             id.self_sufficient
         ));
     }
+}
+
+/// A change of conn or arming: on RTT, to the uplink as a `conn_event`, and
+/// in the log.
+fn conn_changed(tick: u32, t: Timestamp, change: ConnChange) {
+    println!(
+        "EVENT tick={=u32} cause={=str} failsafe={=str}",
+        tick,
+        cause_name(change.cause),
+        failsafe_name(change.failsafe),
+    );
+    // Never waits: a full queue (the uplink down that long) loses the
+    // event, and says so.
+    if EVENTS.try_send(Event { at: t, change }).is_err() {
+        println!("EVENT dropped tick={=u32}", tick);
+        log!(Warning, "conn event dropped, queue full: {}", change);
+    }
+    record(
+        change.log_level(),
+        file!(),
+        line!(),
+        format_args!("{change}"),
+    );
+}
+
+/// The command server's log lines, into the firmware's log.
+fn helm_log(level: Level, args: core::fmt::Arguments<'_>) {
+    record(level, file!(), line!(), args);
 }
 
 /// Starts what reads `bus`, if this firmware can; says so if not.
