@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use coxswain_contract::{
     ActuatorOutputs, BodyVelocity, BoundedList, GeoPoint, MeasurementKind, ModelParams, SensorId,
-    Timestamp,
+    Timestamp, VesselState,
 };
 use coxswain_drivers::actuator_serial::PwmChannel;
 use coxswain_manifest::{BusKind, CompiledManifest};
@@ -148,6 +148,8 @@ pub struct PlantReport {
     /// one field per channel, verbatim.
     pub bad_lines: Vec<String>,
     pub power_reports: u32,
+    /// Where the boat was, every 100 ms.
+    pub track: Vec<(Instant, VesselState)>,
 }
 
 /// The actuator side of the plant: the port and the channel table to read
@@ -286,7 +288,12 @@ pub fn start(manifest: &CompiledManifest, actuators: bool) -> Plant {
         let step = Duration::from_millis(20);
         let mut next = Instant::now();
         let mut report = PlantReport::default();
+        let mut steps = 0u64;
         while !stopped.load(Ordering::Relaxed) {
+            if steps.is_multiple_of(5) {
+                report.track.push((Instant::now(), sim.truth()));
+            }
+            steps += 1;
             if let Some(link) = link.as_mut() {
                 link.poll(&mut sim, &mut report);
                 link.report_power(&sim, &mut report);

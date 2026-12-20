@@ -99,3 +99,11 @@ overflow-checks = true
 # every profile the bench runs.
 overflow-checks = true
 debug = 2
+
+# zenoh-nostd at the pinned rev with a local patch: the board serves Keelson
+# RPCs, which needs each query's `caller` attachment, and connects a
+# station's streams, which needs subscribers it can undeclare. Only the
+# zenoh-nostd crate is vendored; its siblings stay on the git rev.
+# vendor/zenoh-nostd/PATCHES.md says what changed.
+[patch."https://github.com/eclipse-zenoh/zenoh-nostd"]
+zenoh-nostd = { path = "vendor/zenoh-nostd" }

@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# The command rules shared with the conn node (D-041).
+coxswain-core = { path = "../coxswain-core" }
 coxswain-contract = { path = "../coxswain-contract" }
 # N2K enrichment publishing (D-011/D-008): this adapter maps decoded
 # messages onto Keelson subjects, so it needs the decoded type.

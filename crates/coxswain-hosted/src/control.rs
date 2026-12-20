@@ -38,6 +38,8 @@ use coxswain_keelson::{
     wall_to_proto,
 };
 
+use coxswain_core::command::{self, Why};
+
 use crate::mission::{MAX_WAYPOINTS, MIN_PATH_SPEED_MPS, MissionError, Route, Run};
 use crate::{
     ArmError, Axes, Axis, ClaimError, ConnCause, ConnChange, ConnWatch, Core, FailsafeCause,
@@ -58,12 +60,7 @@ pub struct Station {
     pub may_reset: bool,
 }
 
-/// What a full deflection of a stream demands.
-#[derive(Copy, Clone, Debug)]
-pub struct FullHelm {
-    pub surge_n: f64,
-    pub yaw_nm: f64,
-}
+pub use coxswain_core::command::FullHelm;
 
 pub struct Setup {
     pub base_path: String,
@@ -78,6 +75,20 @@ pub struct Setup {
 }
 
 struct Refusal(Code, String);
+
+/// The shared rules' refusals (coxswain-core), as this adapter answers.
+impl From<command::Refusal> for Refusal {
+    fn from(r: command::Refusal) -> Self {
+        let code = match r.code {
+            command::Code::InvalidArgument => Code::InvalidArgument,
+            command::Code::InvalidState => Code::InvalidState,
+            command::Code::PermissionDenied => Code::PermissionDenied,
+            command::Code::Internal => Code::Internal,
+            command::Code::Unsupported => Code::Unsupported,
+        };
+        Refusal(code, r.why.to_string())
+    }
+}
 
 fn refuse<T>(code: Code, why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(code, why.into()))
@@ -206,11 +217,8 @@ impl Control {
         if !self.streams.is_current(sample) {
             return;
         }
-        let (axis, full) = match sample.axis {
-            ControlAxisName::Throttle => (Axis::Surge, full.surge_n),
-            ControlAxisName::Steering => (Axis::Yaw, full.yaw_nm),
-        };
-        core.sample(id, axis, sample.value * full, now);
+        let (axis, demand) = command::demand(sample.axis, sample.value, full);
+        core.sample(id, axis, demand, now);
     }
 
     /// Acts on one call and answers it. `latched`: the emergency stop is.
@@ -392,13 +400,8 @@ impl Control {
                 .iter()
                 .any(|s| s.id == id && self.presence.is_live(&s.caller))
         };
-        if mapping.is_empty() && !live() {
-            return refuse(
-                Code::InvalidState,
-                "no liveliness token for the caller and no streams: nothing would show it lost",
-            );
-        }
-        Ok(())
+        // Shared with the conn node, which has no tokens to see (D-041).
+        Ok(command::check_alive(!mapping.is_empty(), live())?)
     }
 
     // --------------------------------------------------------- ownership
@@ -417,13 +420,13 @@ impl Control {
         let request_id = request.request_id().to_string();
         // Not recorded or published: a stranger could flood either.
         if request_id.is_empty() {
-            return call.refuse(Code::InvalidArgument, "request_id is required");
+            return call.refuse(Code::InvalidArgument, &Why::RequestIdRequired.to_string());
         }
         if request.group() != GROUP {
-            return call.refuse(Code::InvalidArgument, "unknown group");
+            return call.refuse(Code::InvalidArgument, &Why::UnknownGroup.to_string());
         }
         let Some(id) = self.station(call.caller()).map(|s| s.id) else {
-            return call.refuse(Code::PermissionDenied, "caller is not declared");
+            return call.refuse(Code::PermissionDenied, &Why::NotDeclared.to_string());
         };
         let repeated = self
             .granted
@@ -431,7 +434,11 @@ impl Control {
             .any(|(p, r, who)| *p == procedure && *r == request_id && *who == id);
         if !repeated {
             let result = if latched {
-                refuse(Code::InvalidState, "emergency stop latched")
+                Err(command::Refusal {
+                    code: command::Code::InvalidState,
+                    why: Why::EmergencyStopLatched,
+                }
+                .into())
             } else {
                 self.transfer(request, id, &call, core, now, wall)
             };
@@ -462,10 +469,7 @@ impl Control {
             ConnState::Held(owner) => Some(owner),
             ConnState::Unheld => None,
         };
-        let owner_only = || match owner {
-            Some(owner) if owner == id => Ok(()),
-            _ => refuse(Code::InvalidState, "caller is not the owner"),
-        };
+        let owner_only = || command::owner_only(owner, id).map_err(Refusal::from);
         match request {
             Ownership::Request(RequestControl {
                 request_id,
@@ -473,9 +477,7 @@ impl Control {
                 timeout_s,
                 ..
             }) => {
-                if owner == Some(id) {
-                    return refuse(Code::InvalidState, "already the owner");
-                }
+                command::not_owner_yet(owner, id)?;
                 let mapping = self.parse(mapping)?;
                 self.check_alive(id, &mapping)?;
                 if owner.is_none() {
@@ -508,11 +510,13 @@ impl Control {
                 ..
             }) => {
                 if !to.is_empty() && to != by.caller {
-                    return refuse(Code::Unsupported, "a caller takes control for itself only");
+                    return Err(command::Refusal {
+                        code: command::Code::Unsupported,
+                        why: Why::TakesForItselfOnly,
+                    }
+                    .into());
                 }
-                if owner == Some(id) {
-                    return refuse(Code::InvalidState, "already the owner");
-                }
+                command::not_owner_yet(owner, id)?;
                 let mapping = self.parse(mapping)?;
                 self.check_alive(id, &mapping)?;
                 self.grant(id, mapping, core, now, wall, by, request_id, reason)
@@ -557,7 +561,7 @@ impl Control {
                     .pending
                     .take_if(|p| p.request_id == r.pending_request_id)
                 else {
-                    return refuse(Code::InvalidState, "no such pending request");
+                    return Err(no_pending());
                 };
                 self.events.push(ControlOwnershipEvent {
                     group: GROUP.into(),
@@ -574,7 +578,7 @@ impl Control {
                     .pending
                     .take_if(|p| p.request_id == r.pending_request_id && p.id == id)
                 else {
-                    return refuse(Code::InvalidState, "no such pending request");
+                    return Err(no_pending());
                 };
                 self.events.push(ControlOwnershipEvent {
                     group: GROUP.into(),
@@ -587,7 +591,11 @@ impl Control {
             }
             Ownership::AllowTakeover(_) => {
                 owner_only()?;
-                refuse(Code::Unsupported, "takeover is always by rank or consent")
+                Err(command::Refusal {
+                    code: command::Code::Unsupported,
+                    why: Why::TakeoverByRankOrConsent,
+                }
+                .into())
             }
         }
     }
@@ -630,10 +638,20 @@ impl Control {
     ) -> Result<Reply, Refusal> {
         let id = match self.station(call.caller()) {
             Some(s) if core.conn() == ConnState::Held(s.id) => s.id,
-            _ => return refuse(Code::PermissionDenied, "caller is not the owner"),
+            _ => {
+                return Err(command::Refusal {
+                    code: command::Code::PermissionDenied,
+                    why: Why::NotOwner,
+                }
+                .into());
+            }
         };
         if latched {
-            return refuse(Code::InvalidState, "emergency stop latched");
+            return Err(command::Refusal {
+                code: command::Code::InvalidState,
+                why: Why::EmergencyStopLatched,
+            }
+            .into());
         }
         match request {
             Request::Arm(arm) => {
@@ -932,7 +950,11 @@ impl Control {
         let mapping = Mapping::parse(proto, &self.setup.base_path, &self.setup.vessel_id)
             .map_err(|why| Refusal(Code::InvalidArgument, why))?;
         if !mapping.is_empty() && self.setup.full_helm.is_none() {
-            return refuse(Code::Unsupported, "this vessel takes no streams");
+            return Err(command::Refusal {
+                code: command::Code::Unsupported,
+                why: Why::TakesNoStreams,
+            }
+            .into());
         }
         Ok(mapping)
     }
@@ -1088,49 +1110,34 @@ fn speed(mps: f32) -> Result<f64, Refusal> {
 }
 
 fn axes_of(mapping: &Mapping) -> Axes {
-    Axes {
-        surge: mapping.source_key(ControlAxisName::Throttle).is_some(),
-        yaw: mapping.source_key(ControlAxisName::Steering).is_some(),
+    command::axes(
+        mapping.source_key(ControlAxisName::Throttle).is_some(),
+        mapping.source_key(ControlAxisName::Steering).is_some(),
+    )
+}
+
+fn no_pending() -> Refusal {
+    command::Refusal {
+        code: command::Code::InvalidState,
+        why: Why::NoPendingRequest,
     }
+    .into()
 }
 
 fn claim_refusal(e: ClaimError) -> Refusal {
-    match e {
-        ClaimError::ConnHeld => Refusal(
-            Code::PermissionDenied,
-            "caller does not rank above the owner".into(),
-        ),
-        ClaimError::Stopped => Refusal(Code::InvalidState, "stopped".into()),
-        ClaimError::NotHolder => Refusal(Code::InvalidState, "caller is not the owner".into()),
-        ClaimError::AlreadyRegistered
-        | ClaimError::RegistryFull
-        | ClaimError::Unregistered
-        | ClaimError::Permanent => Refusal(Code::Internal, format!("{e:?}")),
-    }
+    command::claim_refusal(e).into()
 }
 
 fn helm_refusal(e: HelmError) -> Refusal {
-    let why = match e {
-        HelmError::NotHolder => "caller is not the owner",
-        HelmError::Stopped => "stopped",
-        HelmError::Streaming => "streams are connected; disconnect them first",
-    };
-    Refusal(Code::InvalidState, why.into())
+    command::helm_refusal(e).into()
 }
 
-/// `DENIED` is for what waiting will not fix.
 fn arm_result(result: Result<(), ArmError>) -> (CommandResult, &'static str) {
-    match result {
-        Ok(()) => ACCEPTED,
-        Err(ArmError::EstimatorNotReady) => {
-            (CommandResult::TemporarilyRejected, "estimator not ready")
-        }
-        Err(ArmError::PositionDegraded) => {
-            (CommandResult::TemporarilyRejected, "position degraded")
-        }
-        Err(ArmError::PowerStale) => (CommandResult::TemporarilyRejected, "power report stale"),
-        Err(ArmError::VoltageLow) => (CommandResult::Denied, "voltage low"),
-        Err(ArmError::Stopped) => (CommandResult::Denied, "stopped"),
-        Err(ArmError::NotHolder) => (CommandResult::Denied, "caller is not the owner"),
-    }
+    let (result, detail) = command::arm_result(result);
+    let result = match result {
+        command::CommandResult::Accepted => CommandResult::Accepted,
+        command::CommandResult::TemporarilyRejected => CommandResult::TemporarilyRejected,
+        command::CommandResult::Denied => CommandResult::Denied,
+    };
+    (result, detail)
 }

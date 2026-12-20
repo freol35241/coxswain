@@ -1,0 +1,32 @@
+# zenoh-nostd at rev 9e12ae8, with coxswain's local patch (PATCHES.md).
+# The workspace inheritance of upstream's Cargo.toml is resolved here; the
+# sibling crates stay on the pinned git rev.
+[package]
+name = "zenoh-nostd"
+version = "0.1.0"
+edition = "2024"
+license = "EPL-2.0 OR Apache-2.0"
+repository = "https://github.com/eclipse-zenoh/zenoh-nostd"
+rust-version = "1.91.0"
+publish = false
+
+[features]
+default = []
+std = []
+alloc = ["dyn-utils/alloc"]
+log = ["std", "zenoh-proto/log", "zenoh-sansio/log"]
+web_console = ["std", "zenoh-proto/web_console", "zenoh-sansio/web_console"]
+defmt = ["zenoh-proto/defmt", "zenoh-sansio/defmt"]
+embedded = ["zenoh-proto/embedded", "zenoh-sansio/embedded"]
+
+[dependencies]
+zenoh-derive = { git = "https://github.com/eclipse-zenoh/zenoh-nostd", rev = "9e12ae802efab42d75b2ecd71c9b77fcff817e55" }
+zenoh-proto = { git = "https://github.com/eclipse-zenoh/zenoh-nostd", rev = "9e12ae802efab42d75b2ecd71c9b77fcff817e55" }
+zenoh-sansio = { git = "https://github.com/eclipse-zenoh/zenoh-nostd", rev = "9e12ae802efab42d75b2ecd71c9b77fcff817e55" }
+dyn-utils = { version = "0.1.1", default-features = false, features = ["macros", "const_panic"] }
+heapless = { version = "0.8", default-features = false }
+static_cell = "2.1.1"
+embassy-futures = "0.1.2"
+embassy-time = "0.5.0"
+embassy-sync = "0.7.2"
+embedded-io-async = "0.7"

@@ -1920,7 +1920,6 @@ dependencies = [
 [[package]]
 name = "zenoh-nostd"
 version = "0.1.0"
-source = "git+https://github.com/eclipse-zenoh/zenoh-nostd?rev=9e12ae802efab42d75b2ecd71c9b77fcff817e55#9e12ae802efab42d75b2ecd71c9b77fcff817e55"
 dependencies = [
  "dyn-utils",
  "embassy-futures",

@@ -18,10 +18,12 @@
 //!   queued in a [`LogQueue`] until the uplink can send it.
 //!
 //! Every message goes out sealed in a `core.Envelope` stamped by
-//! [`WallClock`].
+//! [`WallClock`]. What a station sends the other way, its calls and stream
+//! samples, [`command`] decodes, and encodes the replies.
 #![no_std]
 
 mod clock;
+pub mod command;
 mod conn_watch;
 mod log;
 mod pb;

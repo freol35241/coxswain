@@ -1484,3 +1484,47 @@ Rejected: feeding measurements over Keelson or the debug probe. Either
 would test a path no vessel uses, and leave the real driver untested on
 the target.
 
+
+## D-048: Commands on the conn node: streams only, until zenoh-nostd has liveliness
+
+Status: accepted (2026-12-20).
+
+The conn node serves Keelson's command interfaces (D-041) so a station
+can take the conn, arm and steer it, as on hosted. Two things zenoh-nostd
+lacks shaped how:
+
+- **Who is calling.** Its queries do not expose the attachment that names
+  the caller, though its wire layer decodes it. A local patch of the
+  pinned rev exposes it, and makes subscriber undeclare work (it ended in
+  a `todo!`). Only the `zenoh-nostd` crate is vendored, in
+  `crates/coxswain-conn-h753/vendor/zenoh-nostd`, with `PATCHES.md`
+  saying what changed; nothing is filed upstream for now.
+- **Whether the station is still there.** It cannot watch liveliness
+  tokens. D-041 keeps an orders-only owner by its token, and a streaming
+  owner by its streams. The conn node applies only the stream rule: an
+  owner must connect streams, whose silence for `claimant_heartbeat`
+  loses it, and an owner with none is refused ("nothing would show it
+  lost"), which is hosted's own answer to a station without a token.
+
+The rules are shared, not copied: `coxswain-core`'s `command` module holds
+what a call is refused with and why, which streams a mapping may name,
+what a sample demands, and what arming answers. Hosted's adapter decides
+with it too, and its tests are unchanged. The protocol around the rules is
+each profile's own: the conn node decodes and encodes in
+coxswain-keelson-wire (parity with prost both ways, tests/command_parity.rs),
+and keeps its bookkeeping in `helm.rs`.
+
+What the conn node does not serve yet, and refuses as unsupported rather
+than ignoring: consent (a `request` while another station holds the conn;
+the conn moves by `take` on rank, or by `release`), orders and missions
+(`vehicle_navigation`, `vehicle_mission`), `set_mode`, and the emergency
+stop interface. It does not keep the attachment's `operator`.
+
+Serving queries needs a `'static` session, which zenoh-nostd's static
+builder gives only once; the uplink reconnects. The conn node keeps the
+session in static storage of its own, dropped and reused on each
+reconnect, with every borrower confined to the uplink task (`SessionSlot`).
+
+Rejected for now: implementing liveliness in zenoh-nostd first, the most
+faithful option, but a large change in someone else's code before the
+board could be commanded at all.

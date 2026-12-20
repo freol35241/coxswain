@@ -18,6 +18,8 @@ use coxswain_estimator::Estimator;
 use coxswain_guidance::Guidance;
 use coxswain_supervisor::Supervisor;
 
+pub mod command;
+
 pub use coxswain_estimator::Rejection;
 pub use coxswain_supervisor::{
     ArmError, Axes, Axis, ClaimError, Directive, FailsafeCause, HelmError, Input,

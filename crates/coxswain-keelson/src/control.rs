@@ -16,7 +16,7 @@ use crate::command::Event;
 use crate::convert::open;
 use crate::emergency_stop::EmergencyCall;
 use crate::error::{Error, or_abort};
-use crate::keys::{self, COXSWAIN};
+use crate::keys;
 use crate::proto::keelson::interfaces::control_ownership::{
     AllowTakeover, CancelRequest, DeclineRequest, ReleaseControl, RequestControl, TakeControl,
 };
@@ -28,6 +28,7 @@ use crate::proto::keelson::interfaces::vehicle_navigation::{
 };
 use crate::proto::keelson::{Mission, TimestampedFloat};
 use crate::rpc::{self, Call, Caller, Code};
+pub use coxswain_core::command::{self, ControlAxisName};
 
 pub(crate) const CONTROL_OWNERSHIP: &str = "control_ownership/v1";
 pub(crate) const VEHICLE_CONTROL: &str = "vehicle_control/v1";
@@ -220,24 +221,6 @@ pub(crate) fn serve(
         .collect()
 }
 
-/// The control axes a stream may be connected to.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ControlAxisName {
-    Steering,
-    Throttle,
-}
-
-impl ControlAxisName {
-    pub const ALL: [Self; 2] = [Self::Steering, Self::Throttle];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Steering => "steering",
-            Self::Throttle => "throttle",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct MappedAxis {
     name: ControlAxisName,
@@ -263,33 +246,18 @@ impl Mapping {
         let proto = proto.unwrap_or_default();
         let mut axes = Vec::new();
         for (name, axis) in &proto.axes {
-            let Some(name) = ControlAxisName::ALL
-                .into_iter()
-                .find(|n| n.as_str() == name.as_str())
-            else {
-                return Err(format!("unknown axis {name:?}: steering and throttle only"));
-            };
             let entity = if axis.entity_id.is_empty() {
                 vessel_id
             } else {
                 &axis.entity_id
             };
-            if !exact(entity) || !exact(&axis.source_id) || !exact(&axis.subject) {
-                return Err(format!(
-                    "axis {}: name one exact stream, without wildcards",
-                    name.as_str()
-                ));
-            }
-            // Never silent, so an owner steering by it would never be lost.
-            if entity == vessel_id && axis.source_id.split('/').next() == Some(COXSWAIN) {
-                return Err(format!(
-                    "axis {}: the vessel does not steer by its own telemetry",
-                    name.as_str()
-                ));
-            }
-            if axis.subject.contains('/') {
-                return Err(format!("axis {}: subject is one chunk", name.as_str()));
-            }
+            // The rule is shared with the conn node (coxswain-core).
+            let name = command::check_axis(name, entity, &axis.subject, &axis.source_id, vessel_id)
+                .map_err(|e| {
+                    let mut why = String::new();
+                    let _ = e.fmt_with(name, &mut why);
+                    why
+                })?;
             axes.push(MappedAxis {
                 name,
                 key: keys::pubsub_key(base_path, entity, &axis.subject, &axis.source_id),
@@ -317,19 +285,9 @@ impl Mapping {
     }
 }
 
-/// Key chunks naming one thing: no wildcard, verbatim chunk or separator
-/// zenoh reserves.
-fn exact(text: &str) -> bool {
-    text.split('/').all(|chunk| {
-        !chunk.is_empty() && !chunk.starts_with('@') && !chunk.contains(['*', '$', '?', '#'])
-    })
-}
-
 /// A full deflection is 100 either way, whatever the publisher sends.
 fn deflection(axis: &MappedAxis, percent: f32) -> f64 {
-    let low = if axis.unipolar { 0.0 } else { -100.0 };
-    let value = f64::from(percent).clamp(low, 100.0) / 100.0;
-    if axis.invert { -value } else { value }
+    command::deflection(percent, axis.unipolar, axis.invert)
 }
 
 /// One sample of a connected stream.

@@ -3,7 +3,8 @@
 # from the bench host, and whose thruster and rudder are driven over the
 # ST-LINK's virtual COM port back to the host, where a simulator plays the
 # boat (tests/common/hil.rs). The estimator parameters, effectors and
-# calibration are the example vessel's.
+# calibration are the example vessel's. One station on the bench host
+# commands it over Keelson, by streams (tests/h753_helm.rs).
 
 [manifest]
 schema_version = 14
@@ -119,3 +120,16 @@ channel = 1
 us_min    = 1100
 us_center = 1500
 us_max    = 1900
+
+# The bench host's helm station (D-041). It steers by streams: on the conn
+# node, nothing else shows an owner lost.
+[[claimant]]
+name      = "bench_helm"
+id        = 2
+priority  = 50
+caller    = "bench-host/helm"
+may_reset = true
+
+[helm]
+max_surge_n = 200.0
+max_yaw_nm  = 150.0
