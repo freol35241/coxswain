@@ -1442,6 +1442,11 @@ telemetry is:
   local log, RTT or stderr, keeps every line regardless. It is a Keelson
   setting because it only governs what Keelson carries.
 
-Open: the last words of a node that crashes, held in RAM across the reset
-and published on the next boot. A panic today halts on the probe.
+- **Last words.** A panic or a hard fault on the conn node writes what it
+  was (the panic's location and message, or the fault's pc and lr), with
+  its uptime and the wall time if synced, to a checksummed record in RAM
+  that cortex-m-rt leaves uninitialized. The crash then spins until the
+  watchdog resets the board, which boots safe, as before. That boot takes
+  the record and logs it as a fatal line, so it is said once and goes out
+  when the uplink comes up. The record does not survive a power cycle.
 
