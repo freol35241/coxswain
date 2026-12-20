@@ -22,7 +22,9 @@
 //! `log_message` (boot, network, uplink, clock, conn changes), queued where
 //! they happen and sent, stamped with when, once the uplink can; those
 //! below the manifest's `keelson.log_level` are not queued. Every line is
-//! also on RTT as `LOG <level> <text>`.
+//! also on RTT as `LOG <level> <text>`. A panic or a hard fault keeps its
+//! last words in RAM that survives the watchdog reset it ends in, and the
+//! next boot publishes them as a fatal line.
 //!
 //! Safe mode (no valid manifest, or the last reset was the watchdog's)
 //! never grants the conn to autonomy (D-013). With no manifest there is no
@@ -44,6 +46,7 @@
 //! UPLINK up endpoint=<endpoint>      (each time a session opens)
 //! UPLINK down                        (each time one ends)
 //! LOG <level> <text>                 (each log line, D-046)
+//! LASTWORDS <text>                   (the previous boot's crash, once)
 //! TIMING tick_late_max_us=<n>        (before DONE)
 //! ```
 //!
@@ -53,6 +56,10 @@
 //!   ticks.
 //! - `COXSWAIN_CONN_STALL_AT_TICK=<n>`: at tick n, print `STALL` and stop
 //!   feeding the watchdog (not on a boot after a watchdog reset).
+//! - `COXSWAIN_CONN_PANIC_AT_TICK=<n>`: panic at tick n (not on a boot
+//!   after a watchdog reset), for the last words.
+//! - `COXSWAIN_CONN_FAULT_AT_TICK=<n>`: at tick n, write to the reserved
+//!   addresses below DTCM, a hard fault (likewise).
 //!
 //! With either set, the firmware also waits at boot for the probe to attach
 //! to RTT, which a board without a probe would wait for forever.
@@ -68,6 +75,7 @@ use coxswain_keelson_wire::{
     WallClock, sntp,
 };
 use defmt::println;
+use defmt_rtt as _;
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_futures::select::{Either3, select, select3};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -82,13 +90,12 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
 use zenoh_nostd::session::zenoh;
 use zenoh_nostd::session::{Endpoint, Session};
-use {defmt_rtt as _, panic_probe as _};
 
 use coxswain_conn_h753::boot::{self, hex, reason};
 use coxswain_conn_h753::node::{self, Mode};
 use coxswain_conn_h753::reset::{self, Cause};
 use coxswain_conn_h753::uplink::{Config, TcpLinkManager};
-use coxswain_conn_h753::{clocks, entropy, net, rtt, watchdog};
+use coxswain_conn_h753::{clocks, entropy, last_words, net, rtt, watchdog};
 use coxswain_contract::{
     ArmingState, ConnState, EstimatorHealth, HealthLevel, PowerStatus, Timestamp,
 };
@@ -199,7 +206,12 @@ struct Identity {
 
 const EXIT_AFTER_TICKS: Option<u32> = parse(option_env!("COXSWAIN_CONN_EXIT_AFTER_TICKS"));
 const STALL_AT_TICK: Option<u32> = parse(option_env!("COXSWAIN_CONN_STALL_AT_TICK"));
-const BENCH: bool = EXIT_AFTER_TICKS.is_some() || STALL_AT_TICK.is_some();
+const PANIC_AT_TICK: Option<u32> = parse(option_env!("COXSWAIN_CONN_PANIC_AT_TICK"));
+const FAULT_AT_TICK: Option<u32> = parse(option_env!("COXSWAIN_CONN_FAULT_AT_TICK"));
+const BENCH: bool = EXIT_AFTER_TICKS.is_some()
+    || STALL_AT_TICK.is_some()
+    || PANIC_AT_TICK.is_some()
+    || FAULT_AT_TICK.is_some();
 
 /// A build-time decimal, or a build failure.
 const fn parse(value: Option<&str>) -> Option<u32> {
@@ -363,6 +375,37 @@ async fn main(spawner: Spawner) {
                 mode.name()
             ),
         ),
+    }
+
+    // The previous boot's crash, if it ended in one: said once, here.
+    if let Some(words) = last_words::take() {
+        println!("LASTWORDS {=str}", words.text.as_str());
+        let uptime = words.uptime_ms;
+        match words.wall_s {
+            Some(wall_s) => record(
+                Level::Fatal,
+                "",
+                0,
+                format_args!(
+                    "previous boot crashed at {}.{:03} s uptime, unix {}: {}",
+                    uptime / 1000,
+                    uptime % 1000,
+                    wall_s,
+                    words.text.as_str()
+                ),
+            ),
+            None => record(
+                Level::Fatal,
+                "",
+                0,
+                format_args!(
+                    "previous boot crashed at {}.{:03} s uptime: {}",
+                    uptime / 1000,
+                    uptime % 1000,
+                    words.text.as_str()
+                ),
+            ),
+        }
     }
 
     // The network comes up before the watchdog starts: bringing the MAC
@@ -533,6 +576,14 @@ async fn control(
             });
         }
 
+        if PANIC_AT_TICK == Some(tick) && cause != Cause::IndependentWatchdog {
+            panic!("bench panic at tick {}", tick);
+        }
+        if FAULT_AT_TICK == Some(tick) && cause != Cause::IndependentWatchdog {
+            // SAFETY: none; a bench-only fault on purpose. Reserved on the
+            // H7, as the stack's overflow guard relies on (memory.x).
+            unsafe { core::ptr::write_volatile(0x1fff_fff0 as *mut u32, 0) };
+        }
         if STALL_AT_TICK == Some(tick) && cause != Cause::IndependentWatchdog {
             println!("STALL");
             loop {
@@ -871,5 +922,68 @@ impl core::fmt::Write for Line {
         self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         Ok(())
+    }
+}
+
+/// When the crash happened, for its last words: uptime, and the wall time
+/// if the clock was synced. The clock may be mid-update in the code that
+/// crashed; then without it.
+fn crash_time() -> (u64, Option<i64>) {
+    let at = now();
+    let wall = CLOCK.lock(|c| {
+        c.try_borrow()
+            .ok()
+            .and_then(|c| (c.status(at).source != ClockSource::Unsynced).then(|| c.now(at).seconds))
+    });
+    (at.as_nanos() / 1_000_000, wall)
+}
+
+/// panic-probe's handler, plus the last words (D-046).
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    static PANICKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    cortex_m::interrupt::disable();
+    if !PANICKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        let (uptime_ms, wall_s) = crash_time();
+        match info.location() {
+            Some(l) => last_words::keep(
+                uptime_ms,
+                wall_s,
+                format_args!(
+                    "panicked at {}:{}:{}: {}",
+                    l.file(),
+                    l.line(),
+                    l.column(),
+                    info.message()
+                ),
+            ),
+            None => last_words::keep(
+                uptime_ms,
+                wall_s,
+                format_args!("panicked: {}", info.message()),
+            ),
+        }
+        defmt::error!("{}", defmt::Display2Format(info));
+    }
+    last_words::hard_fault()
+}
+
+/// A fault that was not a panic's: its address, for the next boot to say
+/// (D-046). Then spins until the watchdog resets, as the default handler
+/// did; a debug probe halts here first.
+#[cortex_m_rt::exception]
+unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    let (uptime_ms, wall_s) = crash_time();
+    last_words::keep(
+        uptime_ms,
+        wall_s,
+        format_args!(
+            "hard fault at pc {:#010x}, lr {:#010x}",
+            frame.pc(),
+            frame.lr()
+        ),
+    );
+    loop {
+        cortex_m::asm::nop();
     }
 }

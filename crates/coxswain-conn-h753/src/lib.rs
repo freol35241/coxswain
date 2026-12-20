@@ -159,6 +159,125 @@ pub mod reset {
     }
 }
 
+/// A crash's last words (D-046): what a panic or a hard fault was, kept in
+/// RAM that a reset leaves alone, for the next boot to publish. The node
+/// then has no network to say it on: a crash ends in a watchdog reset.
+///
+/// The record sits in `.uninit`, which cortex-m-rt neither zeroes nor
+/// loads. After a power-on it holds whatever the SRAM came up with, so a
+/// magic number and a checksum tell a record from noise.
+pub mod last_words {
+    use core::mem::MaybeUninit;
+    use core::ptr::{addr_of, addr_of_mut};
+
+    use coxswain_keelson_wire::Text;
+
+    /// The longest message kept; longer ones are cut, ending in `...`.
+    pub const MAX: usize = 160;
+    const MAGIC: u32 = 0x4c57_5244; // "LWRD"
+
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    struct Record {
+        magic: u32,
+        len: u32,
+        uptime_ms: u64,
+        /// Unix seconds, if the wall clock was synced; else `i64::MIN`.
+        wall_s: i64,
+        text: [u8; MAX],
+        check: u32,
+    }
+
+    impl Record {
+        fn checksum(&self) -> u32 {
+            // FNV-1a over everything before `check`.
+            let mut h: u32 = 0x811c_9dc5;
+            let mut eat = |bytes: &[u8]| {
+                for &b in bytes {
+                    h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+                }
+            };
+            eat(&self.magic.to_le_bytes());
+            eat(&self.len.to_le_bytes());
+            eat(&self.uptime_ms.to_le_bytes());
+            eat(&self.wall_s.to_le_bytes());
+            eat(&self.text);
+            h
+        }
+    }
+
+    #[unsafe(link_section = ".uninit.LAST_WORDS")]
+    static mut RECORD: MaybeUninit<Record> = MaybeUninit::uninit();
+
+    /// What the previous boot said before it went.
+    pub struct Words {
+        pub uptime_ms: u64,
+        pub wall_s: Option<i64>,
+        pub text: Text<MAX>,
+    }
+
+    fn pending() -> bool {
+        // SAFETY: plain old data, read whole; any bit pattern is a valid
+        // `Record`, and only the checksum decides whether it is one.
+        let r = unsafe { addr_of!(RECORD).cast::<Record>().read_volatile() };
+        r.magic == MAGIC && r.check == r.checksum() && r.len as usize <= MAX
+    }
+
+    /// Keeps the crash's words, unless some are already kept: a panic ends
+    /// in a hard fault, whose handler must not overwrite the panic's.
+    /// Called with interrupts off, from the panic or fault handler only.
+    pub fn keep(uptime_ms: u64, wall_s: Option<i64>, what: core::fmt::Arguments<'_>) {
+        if pending() {
+            return;
+        }
+        let text = Text::<MAX>::truncated(what);
+        let mut r = Record {
+            magic: MAGIC,
+            len: text.as_str().len() as u32,
+            uptime_ms,
+            wall_s: wall_s.unwrap_or(i64::MIN),
+            text: [0; MAX],
+            check: 0,
+        };
+        r.text[..text.as_str().len()].copy_from_slice(text.as_str().as_bytes());
+        r.check = r.checksum();
+        // SAFETY: single core, interrupts off, and nothing else writes it.
+        unsafe { addr_of_mut!(RECORD).cast::<Record>().write_volatile(r) };
+    }
+
+    /// The previous boot's last words, if it left any; cleared, so they are
+    /// said once. Call once, early in boot.
+    pub fn take() -> Option<Words> {
+        if !pending() {
+            return None;
+        }
+        // SAFETY: as in `pending`; boot runs before anything else could
+        // touch it.
+        let r = unsafe { addr_of!(RECORD).cast::<Record>().read_volatile() };
+        unsafe { addr_of_mut!(RECORD).cast::<u32>().write_volatile(0) };
+        let text = core::str::from_utf8(&r.text[..r.len as usize]).unwrap_or("(not UTF-8)");
+        Some(Words {
+            uptime_ms: r.uptime_ms,
+            wall_s: (r.wall_s != i64::MIN).then_some(r.wall_s),
+            text: Text::truncated(format_args!("{text}")),
+        })
+    }
+
+    /// Ends a crash as panic-probe does: a hard fault, which a debug probe
+    /// catches and which otherwise spins until the watchdog resets.
+    pub fn hard_fault() -> ! {
+        const SHCSR: *mut u32 = 0xE000_ED24usize as _;
+        const USGFAULTENA: u32 = 1 << 18;
+        // SAFETY: clearing UsageFault enable escalates the `udf` below to a
+        // hard fault; nothing else uses UsageFault.
+        unsafe {
+            let shcsr = SHCSR.read_volatile();
+            SHCSR.write_volatile(shcsr & !USGFAULTENA);
+        }
+        cortex_m::asm::udf()
+    }
+}
+
 /// The independent watchdog (IWDG1), clocked from the LSI and so
 /// independent of the main clock tree.
 pub mod watchdog {

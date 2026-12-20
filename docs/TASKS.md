@@ -301,8 +301,10 @@ this before freezing far-end firmware.
       coxswain-keelson-wire; events queue across an outage and carry the
       time they happened. The node's log on Keelson `log_message`, as
       hosted's (D-046), at the manifest's `[keelson] log_level`, lines
-      held across an outage. Open: liveliness tokens (zenoh-nostd has no
-      API); GNSS time; a crashed node's last words on the next boot.
+      held across an outage; a crash's last words, kept in RAM across the
+      watchdog reset and published by the next boot
+      (`tests/h753_last_words.rs`). Open: liveliness tokens (zenoh-nostd
+      has no API); GNSS time.
 - [ ] Hardware watchdog integration, boot-time self-test per manifest.
       Started: IWDG1 (500 ms) and the reset cause from RCC_RSR, with an
       opt-in bench test (`tests/h753_watchdog.rs`) that stalls the loop and
