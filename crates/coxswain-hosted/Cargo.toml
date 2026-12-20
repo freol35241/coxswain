@@ -24,6 +24,9 @@ coxswain-allocation = { path = "../coxswain-allocation" }
 coxswain-manifest = { path = "../coxswain-manifest" }
 # Keelson adapter at the process boundary (D-003, D-008).
 coxswain-keelson = { path = "../coxswain-keelson" }
+# The conn-change watcher (D-038), shared with the conn node so both name
+# causes alike.
+coxswain-keelson-wire = { path = "../coxswain-keelson-wire" }
 # This profile's I/O backend per TASKS Phase 5; real /dev ports (below) are
 # Phase 6, and sim stays the default (D-020: a core artifact, not superseded).
 coxswain-sim = { path = "../coxswain-sim" }

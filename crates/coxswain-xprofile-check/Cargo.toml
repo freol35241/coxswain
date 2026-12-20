@@ -23,4 +23,5 @@ zenoh = "1.10"
 # adapter's own reader and protobuf types: the reference the board must
 # match.
 coxswain-keelson = { path = "../coxswain-keelson" }
+coxswain-contract = { path = "../coxswain-contract" }
 prost = "0.14"

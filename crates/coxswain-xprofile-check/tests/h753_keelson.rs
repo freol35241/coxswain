@@ -7,7 +7,10 @@
 //! the hosted reader accepts the board's `entity_health`; the board's
 //! estimator, supervisor and conn_node sources say what a node with no
 //! sensors should; the clock reports unsynced and stamps uptime from the
-//! epoch; `conn_state` and `manifest` match the manifest written.
+//! epoch; `conn_state` and `manifest` match the manifest written; the
+//! one conn change a sensorless node makes, the position failsafe at its
+//! first tick, arrives as a `conn_event` once the uplink is up, stamped
+//! with the time it happened.
 //!
 //! Opt-in like h753_net: `COXSWAIN_H753_PROBE=1` and `COXSWAIN_H753_ETH=1`,
 //! and zenohd on PATH. Rewrites program flash and both manifest banks.
@@ -18,11 +21,12 @@ use common::{
     build_h753_bench_bin, require_h753_eth, run_on_h753, scratch_dir, write_bank,
 };
 
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-use coxswain_keelson::Observer;
+use coxswain_contract::ConnState;
 use coxswain_keelson::keys::{self, COXSWAIN, subject};
 use coxswain_keelson::proto::{core as kcore, coxswain as cx, keelson};
+use coxswain_keelson::{ConnEventCause, Failsafe, Observer};
 use prost::Message;
 use zenoh::Wait;
 
@@ -88,6 +92,7 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
     let (_zenohd, client) = Zenohd::start(ENDPOINT);
     let mut observer = Observer::new(client.clone(), &base, &entity);
     let health_updates = observer.subscribe_health().unwrap();
+    let conn_events = observer.subscribe_conn_events().unwrap();
     let sub = |subj: &str| {
         client
             .declare_subscriber(keys::pubsub_key(&base, &entity, subj, COXSWAIN))
@@ -154,13 +159,54 @@ fn keelson_telemetry_from_nucleo_h753_reads_like_a_hosted_vessel() {
         }
     );
 
+    // The first tick finds no position: one change, the failsafe. It
+    // happens before the network is up and is published once it is.
+    let event = conn_events
+        .recv_timeout(FIRST_TIMEOUT)
+        .expect("no conn_event from the board");
+    assert_eq!(
+        (
+            event.conn,
+            event.armed,
+            event.previous_holder,
+            event.cause,
+            event.failsafe
+        ),
+        (
+            ConnState::Unheld,
+            false,
+            None,
+            ConnEventCause::Failsafe,
+            Failsafe::PositionDegraded
+        ),
+        "{event:?}"
+    );
+    let event_s = event
+        .enclosed_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    eprintln!(
+        "h753_keelson: conn_event stamped {event_s:.3} s of uptime, first health {enclosed_at} s"
+    );
+    assert!(
+        event_s < enclosed_at as f64,
+        "stamped {event_s} s: when it happened, the first tick, not when it was sent"
+    );
+    assert!(
+        conn_events.recv_timeout(Duration::from_secs(3)).is_err(),
+        "a second conn_event, with nothing changing"
+    );
+
     let (status, raw) = board_run.join().unwrap();
     assert!(
         status.success(),
         "conn exited with {status:?}; raw output:\n{raw}"
     );
     assert!(
-        !raw.contains("UPLINK payload over") && !raw.contains("UPLINK invalid key"),
+        !raw.contains("UPLINK payload over")
+            && !raw.contains("UPLINK invalid key")
+            && !raw.contains("EVENT dropped"),
         "raw output:\n{raw}"
     );
 }

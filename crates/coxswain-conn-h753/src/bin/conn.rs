@@ -56,10 +56,12 @@ use core::cell::RefCell;
 use core::fmt::Write as _;
 
 use cortex_m_semihosting::debug;
-use coxswain_keelson_wire::{self as keelson, ClockSource, WallClock, sntp};
+use coxswain_keelson_wire::{
+    self as keelson, ClockSource, ConnCause, ConnChange, ConnWatch, WallClock, sntp,
+};
 use defmt::println;
 use embassy_executor::{InterruptExecutor, Spawner};
-use embassy_futures::select::select;
+use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{ConfigV4, IpAddress, IpEndpoint, Ipv4Address, Runner, Stack, StackResources};
 use embassy_stm32::interrupt::{self, InterruptExt, Priority};
@@ -67,6 +69,7 @@ use embassy_stm32::peripherals::IWDG1;
 use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Ticker, Timer, with_deadline};
 use zenoh_nostd::session::zenoh;
@@ -117,6 +120,18 @@ unsafe fn UART4() {
 /// to stamp telemetry. Never by the control loop.
 static CLOCK: Mutex<CriticalSectionRawMutex, RefCell<WallClock>> =
     Mutex::new(RefCell::new(WallClock::new()));
+
+/// Conn changes (D-038), from the control loop to the uplink. A queue, not
+/// a `Signal`: every one is published, those during an outage once the
+/// uplink is back, each stamped with when it happened.
+static EVENTS: Channel<CriticalSectionRawMutex, Event, EVENT_QUEUE> = Channel::new();
+const EVENT_QUEUE: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Event {
+    at: Timestamp,
+    change: ConnChange,
+}
 
 /// The latest status, from the control loop to the uplink.
 static STATUS: Signal<CriticalSectionRawMutex, Status> = Signal::new();
@@ -180,6 +195,20 @@ fn failsafe_name(cause: Option<FailsafeCause>) -> &'static str {
         Some(FailsafeCause::PositionDegraded) => "position-degraded",
         Some(FailsafeCause::GeofenceBreach) => "geofence-breach",
         Some(FailsafeCause::ClaimantLost) => "claimant-lost",
+    }
+}
+
+fn cause_name(cause: ConnCause) -> &'static str {
+    match cause {
+        ConnCause::Granted => "granted",
+        ConnCause::Preempted => "preempted",
+        ConnCause::Released => "released",
+        ConnCause::HandedOver => "handed-over",
+        ConnCause::HolderLost => "holder-lost",
+        ConnCause::Armed => "armed",
+        ConnCause::Disarmed => "disarmed",
+        ConnCause::Stopped => "stopped",
+        ConnCause::Failsafe => "failsafe",
     }
 }
 
@@ -308,7 +337,9 @@ async fn main(spawner: Spawner) {
     // No manifest, no vessel config: nothing for the supervisor to run on.
     let services = manifest.as_ref().map(|m| {
         let cfg = node::vessel_config(m, mode);
-        (Estimator::new(&cfg), Supervisor::new(&cfg))
+        let supervisor = Supervisor::new(&cfg);
+        let watch = ConnWatch::new(supervisor.conn(), supervisor.arming());
+        (Estimator::new(&cfg), supervisor, watch)
     });
 
     interrupt::UART4.set_priority(Priority::P6);
@@ -324,7 +355,7 @@ async fn net_task(mut runner: Runner<'static, net::Device>) -> ! {
 #[embassy_executor::task]
 async fn control(
     mut wdg: IndependentWatchdog<'static, IWDG1>,
-    mut services: Option<(Estimator, Supervisor)>,
+    mut services: Option<(Estimator, Supervisor, ConnWatch)>,
     mode: Mode,
     cause: Cause,
 ) {
@@ -340,7 +371,7 @@ async fn control(
         let t = now();
 
         let mut supervision = None;
-        if let Some((estimator, supervisor)) = services.as_mut() {
+        if let Some((estimator, supervisor, watch)) = services.as_mut() {
             let health = estimator.health(t);
             let state = estimator.state(t);
             // No power sensing yet: a non-finite voltage is "no report",
@@ -356,6 +387,19 @@ async fn control(
                     !matches!(d.conn, ConnState::Held(id) if id == coxswain_contract::AUTONOMY),
                     "safe mode granted the conn to autonomy"
                 );
+            }
+            if let Some(change) = watch.after_tick(&d) {
+                println!(
+                    "EVENT tick={=u32} cause={=str} failsafe={=str}",
+                    tick,
+                    cause_name(change.cause),
+                    failsafe_name(change.failsafe),
+                );
+                // Never waits: a full queue (the uplink down that long)
+                // loses the event, and says so.
+                if EVENTS.try_send(Event { at: t, change }).is_err() {
+                    println!("EVENT dropped tick={=u32}", tick);
+                }
             }
             supervision = Some((health, d));
         }
@@ -445,9 +489,10 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     let key = |subject| {
         keelson::pubsub_key::<128>(id.base_path, id.entity_id, subject, keelson::COXSWAIN)
     };
-    let (Ok(health_key), Ok(conn_key), Ok(manifest_key)) = (
+    let (Ok(health_key), Ok(conn_key), Ok(event_key), Ok(manifest_key)) = (
         key(keelson::subject::ENTITY_HEALTH),
         key(keelson::subject::CONN_STATE),
+        key(keelson::subject::CONN_EVENT),
         key(keelson::subject::MANIFEST),
     ) else {
         println!("UPLINK key too long");
@@ -467,13 +512,39 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
     }
     let health_pub = declare!(health_key);
     let conn_pub = declare!(conn_key);
+    let event_pub = declare!(event_key);
     let manifest_pub = declare!(manifest_key);
 
     // A status from before this session is stale: wait for the next one.
     STATUS.reset();
     let mut buf = [0u8; PAYLOAD_MAX];
     loop {
-        let status = STATUS.wait().await;
+        // Seal each into the one buffer, then put it; a put that fails
+        // means the session is gone. A message too large for the buffer is
+        // a bug here, not a network fault: reported, and the rest still go.
+        macro_rules! send {
+            ($publisher:expr, $t:expr, $body:expr) => {
+                match keelson::seal(&mut buf, $t, $body) {
+                    Ok(n) => {
+                        if $publisher.put(&buf[..n]).finish().await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => println!("UPLINK payload over {=usize} bytes", PAYLOAD_MAX),
+                }
+            };
+        }
+        let status = match select(EVENTS.receive(), STATUS.wait()).await {
+            // An event first: stamped with when it happened. One lost to a
+            // failed put is gone; the snapshot after it still says where
+            // the conn is.
+            Either::First(event) => {
+                let t = CLOCK.lock(|c| c.borrow().now(event.at));
+                send!(event_pub, t, |w| keelson::conn_event(w, &event.change));
+                continue;
+            }
+            Either::Second(status) => status,
+        };
         let Some((health, directive)) = status.supervision else {
             continue;
         };
@@ -487,30 +558,15 @@ async fn publish_keelson(session: &Session<'_, Config>, id: &Identity, mode: Mod
             mode: mode.name(),
             safe_mode: mode != Mode::Normal,
         };
-        // Seal each into the one buffer, then put it; a put that fails
-        // means the session is gone. A message too large for the buffer is
-        // a bug here, not a network fault: reported, and the rest still go.
-        macro_rules! send {
-            ($publisher:expr, $body:expr) => {
-                match keelson::seal(&mut buf, t, $body) {
-                    Ok(n) => {
-                        if $publisher.put(&buf[..n]).finish().await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => println!("UPLINK payload over {=usize} bytes", PAYLOAD_MAX),
-                }
-            };
-        }
-        send!(health_pub, |w| keelson::entity_health(
+        send!(health_pub, t, |w| keelson::entity_health(
             w, t, &health, &directive, &node
         ));
-        send!(conn_pub, |w| keelson::conn_state(
+        send!(conn_pub, t, |w| keelson::conn_state(
             w,
             directive.conn,
             directive.arming
         ));
-        send!(manifest_pub, |w| keelson::manifest_info(
+        send!(manifest_pub, t, |w| keelson::manifest_info(
             w,
             &id.hash,
             id.revision,

@@ -17,6 +17,7 @@
 #![no_std]
 
 mod clock;
+mod conn_watch;
 mod pb;
 pub mod sntp;
 
@@ -26,12 +27,14 @@ use coxswain_contract::{ArmingState, ConnState, EstimatorHealth, HealthLevel};
 use coxswain_supervisor::{Directive, FailsafeCause};
 
 pub use clock::{ClockSource, ClockStatus, WallClock, WallTime};
+pub use conn_watch::{ConnCause, ConnChange, ConnWatch, Trigger};
 pub use pb::{Overflow, Writer};
 
 /// Subjects, as coxswain-keelson's `keys::subject` names them.
 pub mod subject {
     pub const ENTITY_HEALTH: &str = "entity_health";
     pub const CONN_STATE: &str = "conn_state";
+    pub const CONN_EVENT: &str = "conn_event";
     pub const MANIFEST: &str = "manifest";
 }
 
@@ -334,6 +337,40 @@ pub fn conn_state(
     w.bool(1, held)?;
     w.uint(2, u64::from(holder))?;
     w.bool(3, arming == ArmingState::Armed)
+}
+
+/// `coxswain.ConnEventMsg`: one conn change (D-038).
+pub fn conn_event(w: &mut Writer<'_>, c: &ConnChange) -> Result<(), Overflow> {
+    let (held, holder) = match c.conn {
+        ConnState::Unheld => (false, 0),
+        ConnState::Held(id) => (true, u32::from(id.0)),
+    };
+    let cause = match c.cause {
+        ConnCause::Granted => 0,
+        ConnCause::Preempted => 1,
+        ConnCause::Released => 2,
+        ConnCause::HolderLost => 4,
+        ConnCause::Armed => 5,
+        ConnCause::Disarmed => 6,
+        ConnCause::Stopped => 7,
+        ConnCause::Failsafe => 8,
+        ConnCause::HandedOver => 9,
+    };
+    let failsafe = match c.failsafe {
+        None => 0,
+        Some(FailsafeCause::Stop) => 1,
+        Some(FailsafeCause::CriticalVoltage) => 2,
+        Some(FailsafeCause::PositionDegraded) => 3,
+        Some(FailsafeCause::GeofenceBreach) => 4,
+        Some(FailsafeCause::ClaimantLost) => 5,
+    };
+    w.bool(1, held)?;
+    w.uint(2, u64::from(holder))?;
+    w.bool(3, c.arming == ArmingState::Armed)?;
+    w.bool(4, c.previous_holder.is_some())?;
+    w.uint(5, c.previous_holder.map_or(0, |id| u64::from(id.0)))?;
+    w.enumeration(6, cause)?;
+    w.enumeration(7, failsafe)
 }
 
 /// `coxswain.ManifestInfo`. The conn node's measurements always come from
