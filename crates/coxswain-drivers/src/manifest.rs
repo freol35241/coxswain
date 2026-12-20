@@ -2,10 +2,13 @@
 //! runs these drivers (hosted, the conn node), so a bus is wired by the
 //! same rules wherever it terminates.
 
-use coxswain_contract::SensorRole;
-use coxswain_manifest::{BusEntry, ChecksumMode, Nmea0183Quirks, SensorEntry};
+use coxswain_contract::{BoundedList, EffectorKind, MAX_EFFECTORS, SensorRole};
+use coxswain_manifest::{
+    BusEntry, ChecksumMode, CompiledManifest, EffectorOutput, Nmea0183Quirks, SensorEntry,
+};
 use coxswain_nmea0183::Quirks;
 
+use crate::actuator_serial::PwmChannel;
 use crate::gnss0183;
 
 /// Position std when GGA carries no HDOP: GGA carries no quality figure
@@ -82,4 +85,60 @@ fn accept_filter(quirks: Option<Nmea0183Quirks>) -> gnss0183::AcceptFilter {
         }
     }
     filter
+}
+
+/// The `$CXOUT` channels of one `actuator_uart` bus, in wire order: each
+/// serial effector on it with its PWM calibration and physical limits.
+/// The compiler has refused a bus whose channels are not contiguous from
+/// 0, so channel `n` is the `n`th field.
+pub fn serial_channels(
+    manifest: &CompiledManifest,
+    bus_id: &str,
+) -> BoundedList<PwmChannel, MAX_EFFECTORS> {
+    let effectors = manifest.effectors.as_slice();
+    let on_channel = |wanted: u16| {
+        effectors
+            .iter()
+            .enumerate()
+            .find_map(|(i, entry)| match entry.output {
+                // Serial outputs only; Cyphal effectors are driven by the
+                // Cyphal actuator path (D-029), not rendered to $CXOUT.
+                EffectorOutput::Serial { channel, pwm }
+                    if channel == wanted && entry.bus.as_str() == bus_id =>
+                {
+                    let (max_pos, max_neg) =
+                        effector_limits(&manifest.config.effectors.as_slice()[i].kind);
+                    Some(PwmChannel {
+                        effector_index: i,
+                        us_min: pwm.us_min,
+                        us_center: pwm.us_center,
+                        us_max: pwm.us_max,
+                        reversed: pwm.reversed,
+                        max_pos,
+                        max_neg,
+                    })
+                }
+                _ => None,
+            })
+    };
+    let mut out = BoundedList::new();
+    let mut channel = 0;
+    while let Some(ch) = on_channel(channel) {
+        let _ = out.push(ch);
+        channel += 1;
+    }
+    out
+}
+
+/// An effector's largest physical output each way: thrust in newtons, or
+/// rudder angle in radians.
+fn effector_limits(kind: &EffectorKind) -> (f64, f64) {
+    match *kind {
+        EffectorKind::FixedThruster {
+            max_thrust_fwd_n,
+            max_thrust_rev_n,
+            ..
+        } => (max_thrust_fwd_n, max_thrust_rev_n),
+        EffectorKind::Rudder { max_angle_rad, .. } => (max_angle_rad, max_angle_rad),
+    }
 }

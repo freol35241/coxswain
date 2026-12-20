@@ -191,6 +191,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "coxswain-allocation"
+version = "0.1.0"
+dependencies = [
+ "coxswain-contract",
+ "libm",
+ "nalgebra",
+]
+
+[[package]]
 name = "coxswain-conn-h753"
 version = "0.1.0"
 dependencies = [
@@ -198,6 +207,7 @@ dependencies = [
  "cortex-m-rt",
  "cortex-m-semihosting",
  "coxswain-contract",
+ "coxswain-core",
  "coxswain-drivers",
  "coxswain-estimator",
  "coxswain-keelson-wire",
@@ -224,6 +234,17 @@ name = "coxswain-contract"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "coxswain-core"
+version = "0.1.0"
+dependencies = [
+ "coxswain-allocation",
+ "coxswain-contract",
+ "coxswain-estimator",
+ "coxswain-guidance",
+ "coxswain-supervisor",
 ]
 
 [[package]]

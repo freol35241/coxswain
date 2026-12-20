@@ -1,0 +1,16 @@
+[package]
+name = "coxswain-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The composed core (estimator, guidance, supervisor, allocation), no_std,
+# shared by coxswain-hosted and the conn node firmware.
+
+[dependencies]
+coxswain-contract = { path = "../coxswain-contract" }
+coxswain-estimator = { path = "../coxswain-estimator" }
+coxswain-guidance = { path = "../coxswain-guidance" }
+coxswain-supervisor = { path = "../coxswain-supervisor" }
+coxswain-allocation = { path = "../coxswain-allocation" }

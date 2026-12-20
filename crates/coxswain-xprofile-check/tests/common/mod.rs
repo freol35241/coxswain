@@ -4,6 +4,8 @@
 //! own and uses only part of it.
 #![allow(dead_code)]
 
+pub mod hil;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

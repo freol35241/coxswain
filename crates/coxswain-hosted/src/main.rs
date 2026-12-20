@@ -19,15 +19,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime};
 
 use coxswain_contract::{
-    ClaimantId, EffectorKind, GeoPoint, License, Measurement, ModelParams, PowerStatus, SensorId,
-    SensorRole, StopSource, Timestamp, VesselState,
+    ClaimantId, GeoPoint, License, Measurement, ModelParams, PowerStatus, SensorId, SensorRole,
+    StopSource, Timestamp, VesselState,
 };
 use coxswain_crsf::{FrameReader, ParseOutcome};
 use coxswain_cyphal::{NodeId, Priority, SubjectId};
 use coxswain_drivers::actuator_serial::{ActuatorSerialDriver, PowerReportReader, PwmChannel};
 use coxswain_drivers::cyphal_actuator::{CyphalActuatorBackend, CyphalEffector, CyphalReport};
 use coxswain_drivers::gnss0183::Gnss0183Driver;
-use coxswain_drivers::manifest::gnss0183_config;
+use coxswain_drivers::manifest::{gnss0183_config, serial_channels};
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_drivers::rc::{self, RcAdapter};
 use coxswain_hosted::control::{self, Control, Station};
@@ -475,70 +475,28 @@ struct Nmea2000Link {
 
 // ------------------------------------------------------------ actuator link
 //
-// $CXOUT rendering (D-026/D-027): the allocator (coxswain-hosted::Core) has
+// $CXOUT rendering (D-026/D-027): the allocator (coxswain-core::Core) has
 // already turned guidance's tau into per-effector physical outputs indexed
 // parallel to `VesselConfig::effectors`; this profile's job is only to map
 // each one through its manifest calibration into microseconds and place it
 // on the wire at its declared channel. No vessel knowledge crosses onto the
 // wire itself (D-027): the far end just copies fields to PWM channels.
 
-fn effector_limits(kind: &EffectorKind) -> (f64, f64) {
-    match *kind {
-        EffectorKind::FixedThruster {
-            max_thrust_fwd_n,
-            max_thrust_rev_n,
-            ..
-        } => (max_thrust_fwd_n, max_thrust_rev_n),
-        EffectorKind::Rudder { max_angle_rad, .. } => (max_angle_rad, max_angle_rad),
-    }
-}
-
-/// Groups the compiled manifest's effectors by their `actuator_uart` bus,
-/// channel-ordered, one group per bus that has at least one effector on it.
-/// Channels are positional on the wire (`$CXOUT` fields are field `i` for
-/// channel `i`); `coxswain-manifest::compile` already refuses a bus whose
-/// declared channels are not contiguous from 0 (v0.5), so this function only
-/// sorts into wire order, it doesn't re-check that rule.
+/// The `actuator_uart` buses with at least one effector on them, each
+/// with its channels in wire order (coxswain-drivers' `serial_channels`).
 fn actuator_bus_channels(
     manifest: &coxswain_manifest::CompiledManifest,
 ) -> Vec<(String, Vec<PwmChannel>)> {
-    let mut by_bus: HashMap<&str, Vec<(u16, PwmChannel)>> = HashMap::new();
-    for (i, entry) in manifest.effectors.as_slice().iter().enumerate() {
-        // Serial outputs only; Cyphal effectors are driven by the Cyphal
-        // actuator path (D-029), not rendered to $CXOUT microseconds here.
-        let EffectorOutput::Serial { channel, pwm } = entry.output else {
-            continue;
-        };
-        let (max_pos, max_neg) = effector_limits(&manifest.config.effectors.as_slice()[i].kind);
-        by_bus.entry(entry.bus.as_str()).or_default().push((
-            channel,
-            PwmChannel {
-                effector_index: i,
-                us_min: pwm.us_min,
-                us_center: pwm.us_center,
-                us_max: pwm.us_max,
-                reversed: pwm.reversed,
-                max_pos,
-                max_neg,
-            },
-        ));
-    }
-    let mut out = Vec::new();
-    for bus in manifest
+    manifest
         .buses
         .iter()
         .filter(|b| b.kind == BusKind::ActuatorUart)
-    {
-        let Some(mut entries) = by_bus.remove(bus.id.as_str()) else {
-            continue;
-        };
-        entries.sort_by_key(|(channel, _)| *channel);
-        out.push((
-            bus.id.as_str().to_string(),
-            entries.into_iter().map(|(_, ch)| ch).collect(),
-        ));
-    }
-    out
+        .map(|b| {
+            let channels = serial_channels(manifest, b.id.as_str());
+            (b.id.as_str().to_string(), channels.as_slice().to_vec())
+        })
+        .filter(|(_, channels)| !channels.is_empty())
+        .collect()
 }
 
 /// One mapped `actuator_uart` bus: the open port, its serial output backend

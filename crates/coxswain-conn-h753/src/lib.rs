@@ -278,6 +278,34 @@ pub mod last_words {
     }
 }
 
+/// USART3, which the NUCLEO wires to its ST-LINK's virtual COM port: the
+/// HIL bench's actuator link to the host (D-047), port `usart3` in the
+/// manifest. Interrupt-driven and buffered both ways, so a writer never
+/// waits on the wire unless its buffer is full.
+pub mod usart3 {
+    use embassy_stm32::peripherals::{PD8, PD9, USART3};
+    use embassy_stm32::usart::{self, BufferedUart};
+    use embassy_stm32::{Peri, bind_interrupts};
+
+    bind_interrupts!(struct Irqs {
+        USART3 => usart::BufferedInterruptHandler<USART3>;
+    });
+
+    /// 8N1 at `baud`, on PD9 (RX) and PD8 (TX).
+    pub fn open(
+        usart: Peri<'static, USART3>,
+        rx: Peri<'static, PD9>,
+        tx: Peri<'static, PD8>,
+        baud: u32,
+        tx_buf: &'static mut [u8],
+        rx_buf: &'static mut [u8],
+    ) -> Result<BufferedUart<'static>, usart::ConfigError> {
+        let mut config = usart::Config::default();
+        config.baudrate = baud;
+        BufferedUart::new(usart, rx, tx, tx_buf, rx_buf, Irqs, config)
+    }
+}
+
 /// The independent watchdog (IWDG1), clocked from the LSI and so
 /// independent of the main clock tree.
 pub mod watchdog {

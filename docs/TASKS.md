@@ -317,9 +317,13 @@ this before freezing far-end firmware.
       its GNSS and heading as NMEA 0183 over UDP to the board's
       `nmea0183_udp` bus; the estimator comes up, the position failsafe
       clears and the fused state the board publishes is where the
-      simulated boat is (`tests/h753_sensors.rs`, tests/hil.toml). Next:
-      outputs back over the ST-LINK virtual COM port to close the loop;
-      GNSS time from the simulated sentences.
+      simulated boat is (`tests/h753_sensors.rs`, tests/hil.toml). The
+      board runs coxswain-core (the composed core, moved out of hosted)
+      and its `actuator_uart` bus writes `$CXOUT` over the ST-LINK virtual
+      COM port, a line a tick, which the simulated hull reads and answers
+      with `$CXPWR` (`tests/h753_outputs.rs`). Next: arm, conn and
+      setpoint requests into the board over Keelson, so guidance runs and
+      the simulated boat moves; GNSS time from the simulated sentences.
 - [ ] Direct PWM output backend (bus kind "pwm") on H7 timer pins: safe timer
       defaults backed by the hardware watchdog; the hosted profile continues
       to refuse this bus kind at boot (D-027). After a watchdog reset the

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/coxswain-contract",
+    "crates/coxswain-core",
     "crates/coxswain-model",
     "crates/coxswain-estimator",
     "crates/coxswain-guidance",
