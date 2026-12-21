@@ -161,15 +161,6 @@ fn a_station_takes_the_conn_and_drives_the_simulated_boat() {
     );
 
     // The boat moved and turned while driven.
-    let at = |when: Instant| {
-        report
-            .track
-            .iter()
-            .min_by_key(|(t, _)| t.max(&when).duration_since(*t.min(&when)))
-            .expect("no track")
-            .1
-    };
-    let (start, end) = (at(drive_from), at(drive_to));
     // Along the way she went, which a turn does not shorten.
     let moved: f64 = report
         .track
@@ -185,14 +176,17 @@ fn a_station_takes_the_conn_and_drives_the_simulated_boat() {
             )
         })
         .sum();
-    let turned = (end.pose.heading_rad - start.pose.heading_rad)
-        .to_degrees()
-        .rem_euclid(360.0);
-    let turned = if turned > 180.0 {
-        turned - 360.0
-    } else {
-        turned
-    };
+    // Summed sample to sample, each step wrapped: she turns more than half
+    // a circle in these 12 s, which end minus start would alias.
+    let turned: f64 = report
+        .track
+        .windows(2)
+        .filter(|w| w[0].0 >= drive_from && w[1].0 <= drive_to)
+        .map(|w| {
+            let d = (w[1].1.pose.heading_rad - w[0].1.pose.heading_rad).to_degrees();
+            (d + 180.0).rem_euclid(360.0) - 180.0
+        })
+        .sum();
     let top_speed = report
         .track
         .iter()
@@ -203,11 +197,10 @@ fn a_station_takes_the_conn_and_drives_the_simulated_boat() {
         report.lines.len()
     );
     assert!(moved > 5.0, "moved only {moved:.1} m");
-    // How much, not which way: at these speeds, under the rudder's 0.5 m/s
-    // floor, the example hull turns against the yaw demand in the
-    // simulator alone too (allocation and coxswain-sim, no board), so the
-    // direction is the model's to answer for, not this link's.
-    assert!(turned.abs() > 10.0, "turned only {turned:.1} deg");
+    // Positive steering is a positive yaw demand: to starboard, heading
+    // growing (NED). The example hull answers 15% with about 300 degrees in
+    // 12 s, spinning down from its top speed.
+    assert!(turned > 90.0, "turned {turned:.1} deg, not to starboard");
 
     // The thruster was driven, and back at zero demand once the owner was
     // lost (the far end centres on silence, but the board must not rely
