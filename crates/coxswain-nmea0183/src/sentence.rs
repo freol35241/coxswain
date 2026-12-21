@@ -26,6 +26,47 @@ pub struct UtcDate {
     pub year: u8,
 }
 
+impl UtcDate {
+    /// The four-digit year, on the usual pivot: `80`-`99` are 1980-1999,
+    /// `00`-`79` are 2000-2079. GPS time starts in 1980; a receiver past
+    /// 2079 is somebody else's problem.
+    pub fn full_year(self) -> u16 {
+        if self.year >= 80 {
+            1900 + u16::from(self.year)
+        } else {
+            2000 + u16::from(self.year)
+        }
+    }
+}
+
+/// UTC date and time of day as nanoseconds since the Unix epoch. `None` for
+/// a day the month does not have (the field check allows 31 everywhere). A
+/// leap second (`second` 60) reads as the next minute's first second.
+pub fn unix_nanos(date: UtcDate, time: UtcTime) -> Option<i128> {
+    let year = i64::from(date.full_year());
+    let month = i64::from(date.month);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if i64::from(date.day) > days_in_month {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), March-based years.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(date.day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let whole = days * 86_400 + i64::from(time.hour) * 3600 + i64::from(time.minute) * 60;
+    Some(i128::from(whole) * 1_000_000_000 + (time.second * 1e9 + 0.5) as i128)
+}
+
 /// GGA: fix data. The wire also carries a UTC time field and altitude/geoid
 /// units and DGPS age/station fields; this crate does not surface them
 /// (design constraint lists exactly these six), though they are still
@@ -333,5 +374,44 @@ fn paired_value(value: &str, unit: &str, expected_unit: &str) -> Result<Option<f
             .map(Some)
             .map_err(|_| ParseError::InvalidField),
         _ => Err(ParseError::InvalidField),
+    }
+}
+
+#[cfg(test)]
+mod utc_tests {
+    use super::*;
+
+    fn date(day: u8, month: u8, year: u8) -> UtcDate {
+        UtcDate { day, month, year }
+    }
+
+    fn time(hour: u8, minute: u8, second: f64) -> UtcTime {
+        UtcTime {
+            hour,
+            minute,
+            second,
+        }
+    }
+
+    #[test]
+    fn unix_nanos_matches_known_instants() {
+        let s = |d, t| unix_nanos(d, t).map(|n| n / 1_000_000_000);
+        // `70` is 2070 on the pivot, not the epoch.
+        assert_eq!(s(date(1, 1, 70), time(0, 0, 0.0)), Some(3_155_760_000));
+        // The NMEA reference RMC: 1994-03-23 12:35:19.
+        assert_eq!(s(date(23, 3, 94), time(12, 35, 19.0)), Some(764_426_119));
+        assert_eq!(s(date(29, 2, 24), time(0, 0, 0.0)), Some(1_709_164_800));
+        assert_eq!(s(date(21, 12, 26), time(8, 30, 0.0)), Some(1_797_841_800));
+        assert_eq!(
+            unix_nanos(date(1, 1, 0), time(0, 0, 1.25)),
+            Some(946_684_801_250_000_000)
+        );
+    }
+
+    #[test]
+    fn days_the_month_does_not_have_are_refused() {
+        assert_eq!(unix_nanos(date(29, 2, 25), time(0, 0, 0.0)), None);
+        assert_eq!(unix_nanos(date(31, 4, 26), time(0, 0, 0.0)), None);
+        assert!(unix_nanos(date(29, 2, 0), time(0, 0, 0.0)).is_some());
     }
 }

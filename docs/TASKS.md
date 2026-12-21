@@ -324,8 +324,9 @@ this before freezing far-end firmware.
       with `$CXPWR` (`tests/h753_outputs.rs`). A station commands the
       board over Keelson (D-048): takes the conn with streams, arms, and
       drives the simulated boat; silence loses the owner and the outputs
-      go back to zero demand (`tests/h753_helm.rs`). Next: GNSS time from
-      the simulated sentences; liveliness, consent and orders on the
+      go back to zero demand (`tests/h753_helm.rs`). The clock takes
+      GNSS time from the simulated RMC, over a wrong NTP server
+      (`tests/h753_gnss_time.rs`). Next: liveliness, consent and orders on the
       board once zenoh-nostd can watch tokens.
 - [ ] Direct PWM output backend (bus kind "pwm") on H7 timer pins: safe timer
       defaults backed by the hardware watchdog; the hosted profile continues

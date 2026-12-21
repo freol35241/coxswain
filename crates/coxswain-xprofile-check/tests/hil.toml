@@ -49,7 +49,7 @@ license = "inner_loop"
 pos     = [0.0, 0.0, 0.0]
 [sensor.nmea0183]
 talkers   = ["GP"]
-sentences = ["GGA", "HDT"]
+sentences = ["GGA", "RMC", "HDT"]
 
 [[sensor]]
 id      = "sim_heading"
@@ -59,7 +59,7 @@ bus     = "sim_udp"
 license = "inner_loop"
 [sensor.nmea0183]
 talkers   = ["GP"]
-sentences = ["GGA", "HDT"]
+sentences = ["GGA", "RMC", "HDT"]
 
 [estimator]
 model   = "fossen_3dof"

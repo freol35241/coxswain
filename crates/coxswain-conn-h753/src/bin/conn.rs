@@ -13,8 +13,9 @@
 //! (D-045), or are the factory ones. The uplink connects to the router
 //! and, once a second, publishes Keelson telemetry as a hosted vessel does
 //! (`entity_health`, `conn_state`, `manifest`, coxswain-keelson-wire),
-//! stamped by the node's wall clock (D-044), which an SNTP task keeps
-//! synced when the manifest names a server. On any failure the uplink
+//! stamped by the node's wall clock (D-044), set from the GNSS receiver's
+//! RMC when it gives a valid one, else by an SNTP task when the manifest
+//! names a server. On any failure the uplink
 //! drops the session and reconnects with backoff. With no manifest there
 //! is no vessel identity, so it publishes a text status instead.
 //!
@@ -109,7 +110,7 @@ use coxswain_contract::{
 };
 use coxswain_core::Core;
 use coxswain_drivers::actuator_serial::{ActuatorSerialDriver, PowerReportReader, PwmChannel};
-use coxswain_drivers::gnss0183::{self, Gnss0183Driver};
+use coxswain_drivers::gnss0183::{self, Gnss0183Driver, GnssTime};
 use coxswain_drivers::manifest::{gnss0183_config, serial_channels};
 use coxswain_drivers::output::{ActuatorSink, OutputBackend, OutputFrame};
 use coxswain_manifest::{Bank, BusEntry, BusKind, CompiledManifest, LogLevel, Selection, SocketV4};
@@ -1164,6 +1165,9 @@ async fn nmea0183_udp_task(
                 }
                 None => {}
             }
+            if let Some(time) = driver.take_time() {
+                gnss_time(time);
+            }
         }
     }
 }
@@ -1210,6 +1214,43 @@ async fn sntp_task(stack: Stack<'static>, server: SocketV4) -> ! {
         };
         Timer::after(wait).await;
     }
+}
+
+/// Syncs the clock from a valid RMC's UTC (D-044): the best source, so it
+/// replaces NTP at once and only another GNSS time replaces it while
+/// fresh. Said when GNSS takes over, not on every sentence.
+fn gnss_time(time: GnssTime) {
+    let (was, holdover, before, taken) = CLOCK.lock(|c| {
+        let mut c = c.borrow_mut();
+        let status = c.status(time.at);
+        let before = c.now(time.at);
+        (
+            status.source,
+            status.holdover,
+            before,
+            c.sync(ClockSource::Gnss, time.at, time.unix_ns),
+        )
+    });
+    if !taken || (was == ClockSource::Gnss && !holdover) {
+        return;
+    }
+    let step_ms = (time.unix_ns
+        - (i128::from(before.seconds) * 1_000_000_000 + i128::from(before.nanos)))
+        / 1_000_000;
+    match was {
+        ClockSource::Unsynced => log!(Info, "clock: synced by GNSS"),
+        _ => log!(
+            Info,
+            "clock: synced by GNSS, was {}, step {} ms",
+            was.name(),
+            step_ms
+        ),
+    }
+    println!(
+        "CLOCK gnss synced unix_s={=i64} step_ms={=i64}",
+        (time.unix_ns / 1_000_000_000) as i64,
+        step_ms as i64
+    );
 }
 
 /// One SNTP exchange; on a good reply, syncs the clock.
