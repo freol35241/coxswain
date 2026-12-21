@@ -1,5 +1,6 @@
 //! GNSS-over-0183 driver: GGA -> position, GST -> position covariance (paired
-//! with GGA), HDT -> heading, RMC -> SOG/COG, VTG parsed and discarded.
+//! with GGA), HDT -> heading, RMC -> SOG/COG and UTC, VTG parsed and
+//! discarded.
 //!
 //! Byte-fed and pure (`push`), not owning any UART or clock: the driver
 //! crate's timestamping policy (see `crate` docs) requires the caller to
@@ -33,7 +34,7 @@ use coxswain_contract::{
 };
 use coxswain_nmea0183::{
     FaaMode, GgaSentence, GstSentence, HdtSentence, ParseError, Quirks, RmcSentence, RmcStatus,
-    Sentence, SentenceReader, TalkerId,
+    Sentence, SentenceReader, TalkerId, unix_nanos,
 };
 
 use crate::Driver;
@@ -254,6 +255,22 @@ impl MeasurementBatch {
     }
 }
 
+/// Times before this (2026-01-01) are not taken from a receiver: what
+/// says so is one with a GPS week-rollover bug, 1024 weeks behind.
+pub const EARLIEST_UTC_UNIX_S: i64 = 1_767_225_600;
+
+/// The UTC a valid RMC gave, and when its sentence arrived: what a wall
+/// clock is set from (D-044). Without PPS the instant is late by the
+/// receiver's output latency plus the transport's, tens to a few hundred
+/// milliseconds, like every measurement this driver stamps.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GnssTime {
+    /// The sentence's UTC, in nanoseconds since the Unix epoch.
+    pub unix_ns: i128,
+    /// The `acquired_at` of the sentence's terminating byte.
+    pub at: Timestamp,
+}
+
 /// Byte-fed GGA/HDT-to-Measurement driver. Owns a `SentenceReader` and
 /// nothing else: no UART, no clock, no allocation.
 pub struct Gnss0183Driver {
@@ -263,6 +280,8 @@ pub struct Gnss0183Driver {
     /// `GST_MAX_AGE`. `None` before the first GST (or after `init`), which is
     /// the scalar-fallback state.
     last_gst: Option<GstStats>,
+    /// The latest valid RMC's UTC, until taken.
+    time: Option<GnssTime>,
 }
 
 impl Gnss0183Driver {
@@ -272,6 +291,7 @@ impl Gnss0183Driver {
             config,
             reader,
             last_gst: None,
+            time: None,
         }
     }
 
@@ -295,6 +315,15 @@ impl Gnss0183Driver {
             Ok(sentence) => self.on_sentence(sentence, acquired_at).map(Ok),
             Err(e) => Some(Err(GnssError::Parse(e))),
         }
+    }
+
+    /// The UTC of the latest valid RMC since the last call, if any. An RMC
+    /// counts when the accept filter takes it, its status is valid, its
+    /// mode is trusted (as for SOG/COG), its date exists and it is not
+    /// before `EARLIEST_UTC_UNIX_S`; whether it also yields SOG/COG does
+    /// not matter. Poll after `push`: a time-only RMC returns `None` there.
+    pub fn take_time(&mut self) -> Option<GnssTime> {
+        self.time.take()
     }
 
     /// Maps one parsed sentence onto a batch of 0-2 measurements, applying
@@ -324,7 +353,10 @@ impl Gnss0183Driver {
             Sentence::Hdt(hdt) => {
                 Some(MeasurementBatch::one(self.hdt_to_heading(hdt, acquired_at)))
             }
-            Sentence::Rmc(rmc) => self.rmc_to_measurements(rmc, acquired_at),
+            Sentence::Rmc(rmc) => {
+                self.note_time(&rmc, acquired_at);
+                self.rmc_to_measurements(rmc, acquired_at)
+            }
             // VTG duplicates RMC's SOG/COG on every receiver that emits
             // both (same track, same instant); emitting from both would
             // double-count the exact way a position out of RMC would
@@ -352,6 +384,22 @@ impl Gnss0183Driver {
         let gst = self.last_gst.as_ref()?;
         let age = now.checked_duration_since(gst.acquired_at)?;
         (age <= GST_MAX_AGE).then_some(gst.cov_ne_m2)
+    }
+
+    fn note_time(&mut self, rmc: &RmcSentence, acquired_at: Timestamp) {
+        if rmc.status != RmcStatus::Valid || !rmc_mode_is_trusted(rmc.mode) {
+            return;
+        }
+        let Some(unix_ns) = unix_nanos(rmc.date, rmc.time) else {
+            return;
+        };
+        if unix_ns < i128::from(EARLIEST_UTC_UNIX_S) * 1_000_000_000 {
+            return;
+        }
+        self.time = Some(GnssTime {
+            unix_ns,
+            at: acquired_at,
+        });
     }
 
     /// RMC -> SOG always (when status/mode gate as trusted), COG only when
@@ -461,6 +509,7 @@ impl Driver for Gnss0183Driver {
     fn init(&mut self) -> Result<(), Self::Error> {
         self.reader = SentenceReader::new(self.config.quirks);
         self.last_gst = None;
+        self.time = None;
         Ok(())
     }
 
@@ -1005,4 +1054,54 @@ mod tests {
         let m = feed(&mut driver, GGA_QUALITY_1, t).unwrap().unwrap().first;
         assert!(matches!(m.kind, MeasurementKind::GnssPosition { .. }));
     }
+
+    #[test]
+    fn a_valid_rmc_gives_its_utc_once() {
+        let mut d = Gnss0183Driver::new(config());
+        assert_eq!(feed(&mut d, RMC_TIME_ONLY, Timestamp::from_nanos(7)), None);
+        assert_eq!(
+            d.take_time(),
+            Some(GnssTime {
+                unix_ns: 1_797_841_800_250_000_000,
+                at: Timestamp::from_nanos(7),
+            })
+        );
+        assert_eq!(d.take_time(), None);
+    }
+
+    #[test]
+    fn rmc_time_needs_a_valid_status_a_trusted_mode_and_a_believable_year() {
+        for body in [
+            &b"$GPRMC,083000.25,V,4807.038,N,01131.000,E,,,211226,,,A*43"[..],
+            b"$GPRMC,083000.25,A,4807.038,N,01131.000,E,,,211226,,,S*46",
+            // The reference RMC's 1994: a receiver past a week rollover.
+            b"$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A",
+            b"$GPRMC,083000.25,A,4807.038,N,01131.000,E,,,300226,,,A*55",
+        ] {
+            let mut d = Gnss0183Driver::new(config());
+            let what = core::str::from_utf8(body).unwrap();
+            // Parsed, so refused for the reason named, not as malformed.
+            let r = feed(&mut d, body, Timestamp::from_nanos(7));
+            assert!(!matches!(r, Some(Err(_))), "{what}: {r:?}");
+            assert_eq!(d.take_time(), None, "{what}");
+        }
+    }
+
+    #[test]
+    fn rmc_time_respects_the_accept_filter_and_init() {
+        let line = RMC_TIME_ONLY;
+        let mut c = config();
+        c.filter.sentences.push(SentenceKind::Gga).unwrap();
+        let mut d = Gnss0183Driver::new(c);
+        feed(&mut d, line, Timestamp::from_nanos(7));
+        assert_eq!(d.take_time(), None);
+
+        let mut d = Gnss0183Driver::new(config());
+        feed(&mut d, line, Timestamp::from_nanos(7));
+        d.init().unwrap();
+        assert_eq!(d.take_time(), None);
+    }
+
+    /// 2026-12-21 08:30:00.25, valid, autonomous, no SOG/COG: time only.
+    const RMC_TIME_ONLY: &[u8] = b"$GPRMC,083000.25,A,4807.038,N,01131.000,E,,,211226,,,A*54";
 }

@@ -4,7 +4,8 @@
 //!
 //! - what its GNSS and heading sensors measure goes as NMEA 0183 over UDP,
 //!   from the host's bench address to the board's `nmea0183_udp` bus, as a
-//!   receiver behind an NMEA-to-UDP gateway would send it;
+//!   receiver behind an NMEA-to-UDP gateway would send it; each fix carries
+//!   this host's UTC, which the board sets its clock from (D-044);
 //! - with an actuator link, it reads the board's `$CXOUT` lines from the
 //!   ST-LINK's virtual COM port, turns each channel's microseconds back
 //!   into thrust or rudder angle (what the ESC and servo would do), drives
@@ -19,7 +20,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coxswain_contract::{
     ActuatorOutputs, BodyVelocity, BoundedList, GeoPoint, MeasurementKind, ModelParams, SensorId,
@@ -58,18 +59,45 @@ fn deg_min(value_deg: f64, deg_digits: usize, pos: char, neg: char) -> String {
     format!("{:0w$}{min:08.5},{hemi}", deg as u32, w = deg_digits)
 }
 
+/// This host's UTC as NMEA's `hhmmss.ss` and `ddmmyy`.
+pub fn utc_fields(at: SystemTime) -> (String, String) {
+    let since = at.duration_since(UNIX_EPOCH).unwrap();
+    let (days, secs) = (since.as_secs() / 86_400, since.as_secs() % 86_400);
+    let centis = since.subsec_millis() / 10;
+    let time = format!(
+        "{:02}{:02}{:02}.{centis:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
+    // Civil from days (Howard Hinnant's algorithm), March-based years.
+    let z = days as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (time, format!("{day:02}{month:02}{:02}", year % 100))
+}
+
 /// A measurement as the receiver would have sent it: GGA for a fix (HDOP
-/// such that the driver's HDOP x UERE gives back its std), HDT for a
-/// heading.
+/// such that the driver's HDOP x UERE gives back its std) and, with it, an
+/// RMC giving the time (no speed or course: the estimator's inputs stay the
+/// fix and the heading); HDT for a heading.
 fn nmea(kind: &MeasurementKind) -> Option<String> {
     match *kind {
         MeasurementKind::GnssPosition { position, std_m } => {
             let hdop = std_m / coxswain_drivers::gnss0183::DEFAULT_UERE_M;
-            Some(sentence(&format!(
-                "GPGGA,120000.00,{},{},1,10,{hdop:.2},10.0,M,0.0,M,,",
-                deg_min(position.lat_rad.to_degrees(), 2, 'N', 'S'),
-                deg_min(position.lon_rad.to_degrees(), 3, 'E', 'W'),
-            )))
+            let (time, date) = utc_fields(SystemTime::now());
+            let lat = deg_min(position.lat_rad.to_degrees(), 2, 'N', 'S');
+            let lon = deg_min(position.lon_rad.to_degrees(), 3, 'E', 'W');
+            Some(
+                sentence(&format!(
+                    "GPGGA,{time},{lat},{lon},1,10,{hdop:.2},10.0,M,0.0,M,,"
+                )) + &sentence(&format!("GPRMC,{time},A,{lat},{lon},,,{date},,,A")),
+            )
         }
         MeasurementKind::Heading { heading_rad, .. } => Some(sentence(&format!(
             "GPHDT,{:.2},T",
@@ -302,7 +330,7 @@ pub fn start(manifest: &CompiledManifest, actuators: bool) -> Plant {
                 if let Some(line) = nmea(&m.kind) {
                     // Before the board's network is up, nobody listens.
                     if socket.send_to(line.as_bytes(), BOARD).is_ok() {
-                        report.sentences += 1;
+                        report.sentences += line.matches('$').count() as u64;
                     }
                 }
             }

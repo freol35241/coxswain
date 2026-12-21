@@ -7,9 +7,11 @@
 pub mod hil;
 
 use std::io::Read;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -274,4 +276,58 @@ pub fn zenoh_client_config(endpoint: &str) -> zenoh::Config {
         ("mode", "\"client\"".into()),
         ("connect/endpoints", format!("[\"{endpoint}\"]")),
     ])
+}
+
+const NTP_TO_UNIX_S: u64 = 2_208_988_800;
+
+/// This host's time plus `offset_s`, as an NTP timestamp.
+fn ntp_now(offset_s: f64) -> [u8; 8] {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+        + Duration::from_secs_f64(offset_s.max(0.0))
+        - Duration::from_secs_f64((-offset_s).max(0.0));
+    let secs = (now.as_secs() + NTP_TO_UNIX_S) as u32;
+    let frac = ((u64::from(now.subsec_nanos()) << 32) / 1_000_000_000) as u32;
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&secs.to_be_bytes());
+    out[4..].copy_from_slice(&frac.to_be_bytes());
+    out
+}
+
+/// A stratum-2 SNTP server that answers every client request until the
+/// test drops the returned stop flag's last holder, recording who asked.
+/// Its time is this host's plus `offset_s`: a wrong server, when not zero.
+pub fn sntp_server(
+    socket: UdpSocket,
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
+    stop: Arc<()>,
+    offset_s: f64,
+) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buf = [0u8; 128];
+    while Arc::strong_count(&stop) > 1 {
+        let Ok((n, peer)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        if n < 48 || buf[0] & 0x07 != 3 {
+            continue;
+        }
+        peers.lock().unwrap().push(peer);
+        let received = ntp_now(offset_s);
+        let mut reply = [0u8; 48];
+        reply[0] = 4 << 3 | 4; // LI 0, version 4, server
+        reply[1] = 2;
+        reply[24..32].copy_from_slice(&buf[40..48]); // originate = their transmit
+        reply[32..40].copy_from_slice(&received);
+        reply[40..48].copy_from_slice(&ntp_now(offset_s));
+        let _ = socket.send_to(&reply, peer);
+    }
+}
+
+pub fn unix_now_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }

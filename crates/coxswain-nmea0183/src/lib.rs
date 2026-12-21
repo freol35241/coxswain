@@ -19,7 +19,7 @@ pub use error::ParseError;
 pub use quirks::Quirks;
 pub use sentence::{
     FaaMode, GgaSentence, GstSentence, HdtSentence, MAX_SENTENCE_LEN, RmcSentence, RmcStatus,
-    Sentence, TalkerId, UtcDate, UtcTime, VtgSentence,
+    Sentence, TalkerId, UtcDate, UtcTime, VtgSentence, unix_nanos,
 };
 
 /// One-shot parse of a complete sentence slice: `$...*hh`, no line

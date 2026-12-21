@@ -1372,7 +1372,15 @@ clock, in the binding, read only where telemetry is stamped.
   next to the router endpoint (not yet).
 
 Sources so far: SNTP, from the manifest's `[conn_node.network] ntp`
-(D-045). GNSS comes with the sensor drivers.
+(D-045), and GNSS: the UTC of each RMC the GNSS-over-0183 driver accepts
+(its talker and sentence filter, status valid, a trusted mode, as for
+SOG/COG), stamped on receipt like any measurement. Without PPS that is
+late by the receiver's output latency and the transport's, tens to a few
+hundred milliseconds; that is the GNSS source's accuracy until PPS comes.
+A receiver's date before 2026 is refused, as what a GPS week-rollover bug
+gives. The two-digit year pivots at 80 (1980-2079). The first GNSS sync,
+and the one after NTP or holdover, is logged with its step; later ones
+are not (amended 2026-12-21, tests/h753_gnss_time.rs).
 
 The same change puts Keelson on the conn node (coxswain-keelson-wire): the
 hosted vessel's `entity_health`, `conn_state` and `manifest`, byte for byte
