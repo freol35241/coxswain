@@ -198,7 +198,7 @@ fn a_station_takes_the_conn_and_drives_the_simulated_boat() {
     );
     assert!(moved > 5.0, "moved only {moved:.1} m");
     // Positive steering is a positive yaw demand: to starboard, heading
-    // growing (NED). The example hull answers 15% with about 300 degrees in
+    // growing (NED). The example hull answers 15% with about 280 degrees in
     // 12 s, spinning down from its top speed.
     assert!(turned > 90.0, "turned {turned:.1} deg, not to starboard");
 

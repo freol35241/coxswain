@@ -18,7 +18,7 @@ pub use coxswain_contract::{ActuationCapability, MAX_EFFECTORS};
 use coxswain_contract::{EffectorConfig, EffectorKind, ForceDemand};
 use nalgebra::{Cholesky, SMatrix, Vector3};
 
-use model::{column, limits};
+use model::{column, limits, solver_column};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -111,7 +111,7 @@ impl Allocator {
         // whatever is left free mid-solve.
         let mut max_col_norm_sq = 0.0_f64;
         for cfg in effectors {
-            let wcol = weight.component_mul(&column(&cfg.kind, surge_mps));
+            let wcol = weight.component_mul(&solver_column(&cfg.kind, surge_mps));
             max_col_norm_sq = max_col_norm_sq.max(wcol.norm_squared());
         }
         let lambda = LAMBDA_REL * max_col_norm_sq;
@@ -128,7 +128,10 @@ impl Allocator {
             let mut bw = SMatrix::<f64, 3, MAX_EFFECTORS>::zeros();
             for (i, cfg) in effectors.iter().enumerate() {
                 if free[i] {
-                    bw.set_column(i, &weight.component_mul(&column(&cfg.kind, surge_mps)));
+                    bw.set_column(
+                        i,
+                        &weight.component_mul(&solver_column(&cfg.kind, surge_mps)),
+                    );
                 }
             }
             let tau_w = weight.component_mul(&tau_residual);
@@ -150,7 +153,7 @@ impl Allocator {
                 }
                 Some((i, bound)) => {
                     values[i] = bound;
-                    tau_residual -= column(&effectors[i].kind, surge_mps) * bound;
+                    tau_residual -= solver_column(&effectors[i].kind, surge_mps) * bound;
                     free[i] = false;
                 }
             }
@@ -201,7 +204,8 @@ fn worst_violator(
 
 /// Forward map tau = B f, the honest achieved-tau half of the D-020
 /// pattern: the simulator drives its plant from this instead of the raw
-/// demand, so saturation and underactuation show up in replay.
+/// demand, so saturation and underactuation show up in replay. A rudder's
+/// force follows the actual speed, without the solver's floor: none at rest.
 pub fn achieved_tau(effectors: &[EffectorConfig], values: &[f64], surge_mps: f64) -> ForceDemand {
     let mut tau = Vector3::zeros();
     for (cfg, &f) in effectors.iter().zip(values) {
@@ -522,6 +526,22 @@ mod tests {
         let out = a.allocate(tau(0.0, 0.0, 5.0), 0.01);
         assert!(out.values[1].is_finite());
         assert!(out.values[1].abs() <= 0.6 + 1e-9);
+    }
+
+    #[test]
+    fn rudder_achieves_nothing_at_rest() {
+        let cfg = esc_and_rudder();
+        let a = Allocator::new(&cfg).unwrap();
+        let out = a.allocate(tau(0.0, 0.0, 5.0), 0.0);
+        assert!(out.values[1].abs() > 1e-3, "{:?}", out.values);
+        assert_eq!(out.achieved.sway_n, 0.0);
+        assert_eq!(out.achieved.yaw_nm, 0.0);
+
+        // Half the floor speed: a quarter of the authority the solver
+        // assumed, so a quarter of the demand (less the sliver of yaw the
+        // solver trades against the coupled sway).
+        let out = a.allocate(tau(0.0, 0.0, 5.0), 0.25);
+        assert!((out.achieved.yaw_nm - 1.25).abs() < 1e-3, "{out:?}");
     }
 
     #[test]

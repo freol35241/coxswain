@@ -29,13 +29,12 @@ pub enum EffectorKind {
         max_thrust_fwd_n: f64,
         max_thrust_rev_n: f64,
     },
-    /// Side force model: Y = k * u_eff^2 * delta, with k =
-    /// `side_force_n_per_rad_mps2` and u_eff = max(|u|,
-    /// `min_effective_speed_mps`). Yaw moment N = `pos_x_m` * Y (rudder sits
-    /// astern, `pos_x_m` negative). `min_effective_speed_mps` is the
-    /// authority floor from D-026: it keeps the allocator from dividing by a
-    /// vanishing u^2, and it is honest about a rudder having no authority at
-    /// rest.
+    /// Side force model: Y = k * u^2 * delta, with k =
+    /// `side_force_n_per_rad_mps2`. Yaw moment N = `pos_x_m` * Y (rudder sits
+    /// astern, `pos_x_m` negative). `min_effective_speed_mps` is the floor
+    /// from D-026: the allocator solves for the angle as if u were no lower,
+    /// so it never divides by a vanishing u^2. The achieved force has no
+    /// floor: a rudder has no authority at rest.
     Rudder {
         pos_x_m: f64,
         side_force_n_per_rad_mps2: f64,

@@ -173,11 +173,10 @@ fn twin_thruster_outputs_match_achieved_tau_trajectory() {
 }
 
 /// The rudder's authority is speed-scheduled (D-026): the same deflection
-/// develops a real yaw rate at cruise speed, and only a fraction of that at
-/// a near-zero truth speed, because `achieved_tau` evaluates u_eff at the
-/// truth surge speed captured when `apply_outputs` was called, clamped no
-/// lower than the effector's own authority floor. This is the
-/// underactuation-at-low-speed honesty D-026 asks the simulator for.
+/// develops a real yaw rate at cruise speed and none at rest, because
+/// `achieved_tau` evaluates the rudder at the truth surge speed captured when
+/// `apply_outputs` was called. This is the underactuation-at-low-speed
+/// honesty D-026 asks the simulator for.
 #[test]
 fn rudder_authority_scales_with_truth_speed() {
     let yaw_rate_after = |u0: f64| {
@@ -199,10 +198,7 @@ fn rudder_authority_scales_with_truth_speed() {
     let cruise = yaw_rate_after(3.0);
     let dead_stop = yaw_rate_after(0.0);
     assert!(cruise.abs() > 0.1, "cruise yaw rate too small: {cruise}");
-    assert!(
-        dead_stop.abs() < 0.1 * cruise.abs(),
-        "dead-stop yaw rate {dead_stop} not small relative to cruise {cruise}"
-    );
+    assert_eq!(dead_stop, 0.0, "the rudder steered at rest");
 }
 
 /// Zero rudder angle contributes nothing to `achieved_tau` regardless of
