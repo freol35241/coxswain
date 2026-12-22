@@ -326,10 +326,7 @@ this before freezing far-end firmware.
       drives the simulated boat; silence loses the owner and the outputs
       go back to zero demand (`tests/h753_helm.rs`). The clock takes
       GNSS time from the simulated RMC, over a wrong NTP server
-      (`tests/h753_gnss_time.rs`). Open: coxswain-sim's plant
-      applies the rudder's low-speed floor (it maps outputs through the
-      allocator's column), so the simulated rudder steers at rest, which
-      D-026 says it cannot. Next: liveliness, consent and orders on the
+      (`tests/h753_gnss_time.rs`). Next: liveliness, consent and orders on the
       board once zenoh-nostd can watch tokens.
 - [ ] Direct PWM output backend (bus kind "pwm") on H7 timer pins: safe timer
       defaults backed by the hardware watchdog; the hosted profile continues
